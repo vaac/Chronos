@@ -4,6 +4,15 @@ on:
   push:
     branches: [chapter-based-seek]
   workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: Publish a Chapter Edition pre-release
+        type: boolean
+        default: false
+      release_iteration:
+        description: Positive integer suffix for the tag (for example 1)
+        type: string
+        default: '1'
 
 permissions:
   contents: read
@@ -41,3 +50,60 @@ jobs:
           name: Chronos-Chapters-Windows-x64
           path: target/windows-package/Chronos-Chapters-Setup-x64.exe
           if-no-files-found: error
+
+  prerelease:
+    if: >-
+      github.repository == 'vaac/Chronos' &&
+      github.ref == 'refs/heads/chapter-based-seek' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) ||
+       (github.event_name == 'push' && contains(github.event.head_commit.message, 'Chapter-Prerelease:')))
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: chronos-chapter-prerelease
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chronos-Chapters-Windows-x64
+          path: release-assets
+      - name: Publish Chapter Edition pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_ITERATION: ${{ inputs.release_iteration }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+              $iteration = $env:DISPATCH_ITERATION
+          } else {
+              $trailers = [regex]::Matches($env:PUSH_MESSAGE, '(?m)^Chapter-Prerelease: ([1-9][0-9]*)\r?$')
+              if ($trailers.Count -ne 1) { throw 'Expected exactly one Chapter-Prerelease: N commit trailer.' }
+              $iteration = $trailers[0].Groups[1].Value
+          }
+          if ($iteration -cnotmatch '^[1-9][0-9]*$') { throw 'The pre-release iteration must be a positive integer.' }
+
+          $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$').Matches[0].Groups[1].Value
+          $displayVersion = "$version-chapter.$iteration"
+          $tag = "v$displayVersion"
+          $asset = 'release-assets/Chronos-Chapters-Setup-x64.exe'
+          if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing installer: $asset" }
+
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/chapter-based-seek" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
+              throw 'Only the current head of chapter-based-seek can be published.'
+          }
+
+          $existing = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq (' .[] | select(.tag_name == "{0}") | .tag_name' -f $tag)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify existing releases.' }
+          if ($existing) { throw "A release already exists for $tag." }
+
+          gh api "repos/$env:GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Could not create the new tag $tag. Existing refs are never moved." }
+
+          gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false --title "Chronos Chapter Edition $displayVersion" --notes-file 'packaging/chapter-prerelease.md'
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish $tag." }
