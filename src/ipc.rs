@@ -5,16 +5,14 @@ use interprocess::local_socket::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const SOCKET_NAME: &str = "chronos-ipc.sock";
-
-pub fn send_path(path: String) {
+pub fn send_path(socket_name: &str, path: String) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("failed to build IPC client runtime");
 
     rt.block_on(async move {
-        let Ok(name) = SOCKET_NAME.to_ns_name::<GenericNamespaced>() else {
+        let Ok(name) = socket_name.to_ns_name::<GenericNamespaced>() else {
             return;
         };
         if let Ok(conn) = Stream::connect(name).await {
@@ -24,7 +22,7 @@ pub fn send_path(path: String) {
     });
 }
 
-pub fn start_server(tx: std::sync::mpsc::Sender<String>) {
+pub fn start_server(socket_name: String, tx: std::sync::mpsc::Sender<String>) {
     std::thread::Builder::new()
         .name("ipc-server".into())
         .spawn(move || {
@@ -34,7 +32,7 @@ pub fn start_server(tx: std::sync::mpsc::Sender<String>) {
                 .expect("failed to build IPC server runtime");
 
             rt.block_on(async move {
-                if let Err(e) = run_server(tx).await {
+                if let Err(e) = run_server(&socket_name, tx).await {
                     log::error!("IPC server error: {e}");
                 }
             });
@@ -42,8 +40,8 @@ pub fn start_server(tx: std::sync::mpsc::Sender<String>) {
         .expect("failed to spawn IPC server thread");
 }
 
-async fn run_server(tx: std::sync::mpsc::Sender<String>) -> Result<()> {
-    let name = SOCKET_NAME.to_ns_name::<GenericNamespaced>()?;
+async fn run_server(socket_name: &str, tx: std::sync::mpsc::Sender<String>) -> Result<()> {
+    let name = socket_name.to_ns_name::<GenericNamespaced>()?;
     let listener = ListenerOptions::new().name(name).create_tokio()?;
 
     loop {

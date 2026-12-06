@@ -1,0 +1,43 @@
+name: Chronos Chapters Windows
+
+on:
+  push:
+    branches: [chapter-based-seek]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch Windows build dependencies
+        shell: pwsh
+        run: ./packaging/get-windows-dependencies.ps1
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $env:Path = "$env:GITHUB_WORKSPACE\lib\ffmpeg\bin;$env:GITHUB_WORKSPACE\lib\mpv;$env:Path"
+          cargo test --release --locked
+
+      - name: Build and test both setup modes
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+              choco install innosetup --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ./packaging/package-windows.ps1 -Compiler $compiler
+          ./packaging/test-windows-setup.ps1
+
+      - name: Upload setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chronos-Chapters-Windows-x64
+          path: target/windows-package/Chronos-Chapters-Setup-x64.exe
+          if-no-files-found: error
