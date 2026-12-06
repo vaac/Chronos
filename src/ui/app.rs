@@ -17,7 +17,11 @@ use rfd::FileDialog;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+mod chapter_controls;
+use chapter_controls::ChapterControls;
+
 pub struct App {
+    chapters: ChapterControls,
     mpv: MpvManager,
     gl: Arc<Context>,
     gl_renderer: Arc<Mutex<MpvTextureRenderer>>,
@@ -89,6 +93,7 @@ impl App {
         );
 
         let mut app = Self {
+            chapters: ChapterControls::default(),
             mpv: MpvManager::new(&**get_proc, &config).expect(""),
             gl: Arc::clone(gl),
             gl_renderer,
@@ -164,6 +169,7 @@ impl App {
         self.last_seek_time = 0.0;
 
         self.mpv.load_file(&path);
+        self.open_chapters(&path);
     }
 
     fn capture_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -338,6 +344,20 @@ impl App {
         let hk = self.config.hotkeys.clone();
         let mut zoom_req: Option<f32> = None;
         ui.input(|i| {
+            if self.mpv.is_loaded && self.chapters.store.available() {
+                if i.key_pressed(hk.add_chapter) {
+                    self.add_chapter();
+                }
+                if i.key_pressed(hk.previous_chapter) {
+                    self.navigate_chapter(false);
+                }
+                if i.key_pressed(hk.next_chapter) {
+                    self.navigate_chapter(true);
+                }
+                if i.key_pressed(hk.toggle_chapter_range) {
+                    self.toggle_chapter_range();
+                }
+            }
             if i.key_pressed(hk.play_pause) {
                 self.mpv.toggle_pause();
             }
@@ -459,6 +479,7 @@ impl App {
                             ui.add_enabled_ui(self.mpv.is_loaded, |ui| {
                                 if ui.button("ファイルを閉じる").clicked() {
                                     self.mpv.close_file();
+                                    self.chapters = ChapterControls::default();
                                     ui.close();
                                 }
                             });
@@ -477,6 +498,7 @@ impl App {
                         },
                     );
 
+                    self.chapter_menu(ui);
                     if ui
                         .button(egui::RichText::new("ログ").color(egui::Color32::WHITE))
                         .clicked()
@@ -529,6 +551,7 @@ impl App {
         let mut marker_request = None;
         ui.add(SeekbarWidget::new(
             &self.mpv,
+            &self.chapters.store.entries,
             &mut seek_request,
             &mut marker_request,
             &mut self.thumbnail_manager,
@@ -883,6 +906,7 @@ impl eframe::App for App {
         self.ui_open_log_window(ui);
 
         self.ui_open_settings_window(ui);
+        self.chapter_window(ui);
 
         self.draw_software_cursor(ui);
 
