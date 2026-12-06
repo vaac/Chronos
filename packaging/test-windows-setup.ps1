@@ -4,7 +4,7 @@ $setup = Join-Path $root 'target\windows-package\Chronos-Chapters-Setup-x64.exe'
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("chronos-setup-" + [guid]::NewGuid())
 $installed = Join-Path $temp 'installed'
 $portable = Join-Path $temp 'portable'
-$apps = 'HKCU:\Software\RegisteredApplications'
+$apps = 'HKEY_CURRENT_USER\Software\RegisteredApplications'
 $name = 'Chronos Chapters'
 $progId = 'HKCU:\Software\Classes\vaac.ChronosChapters.Video'
 
@@ -26,21 +26,21 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 Invoke-Setup Portable $portable
 if (!(Test-Path -LiteralPath "$portable\portable.ini") -or
     (Test-Path -LiteralPath "$portable\unins000.exe") -or
-    (Get-ItemPropertyValue -Path $apps -Name $name -ErrorAction SilentlyContinue)) {
+    ([Microsoft.Win32.Registry]::GetValue($apps, $name, $null))) {
     throw 'Portable setup changed Windows app registration or did not create its marker.'
 }
 
 Invoke-Setup Installed $installed
 if ((Test-Path -LiteralPath "$installed\portable.ini") -or
     !(Test-Path -LiteralPath "$installed\unins000.exe") -or
-    (Get-ItemPropertyValue -Path $apps -Name $name) -ne 'Software\vaac\ChronosChapters\Capabilities' -or
+    ([Microsoft.Win32.Registry]::GetValue($apps, $name, $null)) -ne 'Software\vaac\ChronosChapters\Capabilities' -or
     (Get-Item -LiteralPath "$progId\shell\open\command").GetValue('') -ne ('"{0}\Chronos-Chapters.exe" "%1"' -f $installed)) {
     throw 'Installed setup did not register its executable.'
 }
 
 $process = Start-Process "$installed\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -Wait -PassThru
 if ($process.ExitCode -ne 0 -or
-    (Get-ItemPropertyValue -Path $apps -Name $name -ErrorAction SilentlyContinue) -or
+    ([Microsoft.Win32.Registry]::GetValue($apps, $name, $null)) -or
     !(Test-Path -LiteralPath "$portable\Chronos-Chapters.exe")) {
     throw 'Uninstall did not remove the installed app registration and preserve the portable copy.'
 }
