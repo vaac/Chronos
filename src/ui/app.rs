@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, CursorMode};
-use crate::ui::config_window::{key_label, ConfigWindow};
+use crate::ui::config_window::{ConfigWindow, key_label};
 use crate::ui::log_window::LogWindow;
 use crate::ui::seekbar::SeekbarWidget;
 use crate::ui::toast::*;
@@ -7,11 +7,11 @@ use crate::video::mpv_manager::MpvManager;
 use crate::video::mpv_texture_renderer::MpvTextureRenderer;
 use crate::video::thumbnail::ThumbnailManager;
 use arboard::Clipboard;
+use eframe::glow;
 use eframe::{Frame, egui};
 use egui::Ui;
 use egui_glow::CallbackFn;
 use egui_phosphor::regular;
-use eframe::glow;
 use glow::Context;
 use rfd::FileDialog;
 use std::collections::BTreeMap;
@@ -98,7 +98,10 @@ impl App {
             gl: Arc::clone(gl),
             gl_renderer,
             ipc_rx,
-            pre_maximize_inner_size: egui::Vec2::new(config.window_width as f32, config.window_height as f32),
+            pre_maximize_inner_size: egui::Vec2::new(
+                config.window_width as f32,
+                config.window_height as f32,
+            ),
             config,
             log_window: LogWindow::new(),
             config_window: ConfigWindow::default(),
@@ -327,8 +330,9 @@ impl App {
             if let Some(rect) = self.pre_maximize_rect {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(self.pre_maximize_inner_size));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    self.pre_maximize_inner_size,
+                ));
             }
         }
 
@@ -376,10 +380,18 @@ impl App {
             }
 
             if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
-                if i.key_pressed(hk.zoom_quarter) { zoom_req = Some(0.25); }
-                if i.key_pressed(hk.zoom_half) { zoom_req = Some(0.5); }
-                if i.key_pressed(hk.zoom_original) { zoom_req = Some(1.0); }
-                if i.key_pressed(hk.zoom_double) { zoom_req = Some(2.0); }
+                if i.key_pressed(hk.zoom_quarter) {
+                    zoom_req = Some(0.25);
+                }
+                if i.key_pressed(hk.zoom_half) {
+                    zoom_req = Some(0.5);
+                }
+                if i.key_pressed(hk.zoom_original) {
+                    zoom_req = Some(1.0);
+                }
+                if i.key_pressed(hk.zoom_double) {
+                    zoom_req = Some(2.0);
+                }
             }
         });
 
@@ -401,7 +413,12 @@ impl App {
 
         let (inner, outer, monitor, maximized) = ctx.input(|i| {
             let vp = i.viewport();
-            (vp.inner_rect, vp.outer_rect, vp.monitor_size, vp.maximized.unwrap_or(false))
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.monitor_size,
+                vp.maximized.unwrap_or(false),
+            )
         });
 
         let ppp = ctx.pixels_per_point();
@@ -774,7 +791,12 @@ impl App {
             .frame(egui::Frame::NONE.fill(egui::Color32::DARK_GRAY))
             .show(ui, |ui| {
                 egui::Frame::NONE
-                    .inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 })
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 0,
+                        bottom: 4,
+                    })
                     .show(ui, |ui| {
                         let loaded = self.mpv.is_loaded;
 

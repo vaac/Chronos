@@ -129,14 +129,17 @@ impl App {
     fn activate_start(&mut self, anchor: SeekAnchor, position: Option<f64>) {
         self.drag_pos = None;
         self.mpv.seek_start.activate(anchor);
-        if canonical_time_ms(position.unwrap_or(self.mpv.current_time)) < anchor.time_ms() {
+        if position
+            .or_else(|| self.mpv.valid_position())
+            .is_none_or(|position| canonical_time_ms(position) < anchor.time_ms())
+        {
             self.mpv.seek_absolute(anchor.seconds());
         }
     }
 
-    fn select_chapter_start(&mut self, ms: u64) {
+    fn select_chapter_start(&mut self, ms: u64, position: Option<f64>) {
         self.chapters.selected = Some(ms);
-        self.activate_start(SeekAnchor::Chapter(ms), None);
+        self.activate_start(SeekAnchor::Chapter(ms), position);
     }
 
     fn toggle_chapter_range(&mut self) {
@@ -182,7 +185,7 @@ impl App {
                         .seek_start
                         .chapter_visible(ms, self.config.hide_chapters_before_start)
                 }) {
-                    self.select_chapter_start(ms);
+                    self.select_chapter_start(ms, None);
                 } else {
                     self.chapters.open = true;
                 }
@@ -190,11 +193,10 @@ impl App {
             Control::ToggleRange => self.toggle_chapter_range(),
             Control::SetCurrentStart => {
                 if let Some(position) = self.chapter_position() {
-                    let anchor = SeekAnchor::at_position(position, &self.chapters.store.entries);
-                    if let SeekAnchor::Chapter(ms) = anchor {
-                        self.chapters.selected = Some(ms);
+                    match SeekAnchor::at_position(position, &self.chapters.store.entries) {
+                        SeekAnchor::Chapter(ms) => self.select_chapter_start(ms, Some(position)),
+                        anchor => self.activate_start(anchor, Some(position)),
                     }
-                    self.activate_start(anchor, Some(position));
                 }
             }
         }
@@ -381,7 +383,7 @@ impl App {
                 self.chapters.selected = Some(ms);
                 self.mpv.seek_absolute(SeekAnchor::Chapter(ms).seconds());
             }
-            Some(Action::Start(ms)) => self.select_chapter_start(ms),
+            Some(Action::Start(ms)) => self.select_chapter_start(ms, None),
             Some(Action::Delete(ms)) => {
                 let mut entries = self.chapters.store.entries.clone();
                 entries.retain(|c| c.time_ms != ms);

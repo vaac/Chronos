@@ -636,8 +636,19 @@ mod tests {
             )?;
             tx.send((Command::Pause(false), 4, None)).unwrap();
             wait_for(&snapshot, |s| s.revision == 4 && s.playing, ext)?;
-            tx.send((Command::Pause(true), 5, None)).unwrap();
-            wait_for(&snapshot, |s| s.revision == 5 && !s.playing, ext)?;
+            tx.send((Command::Seek(9.0, SeekKind::Exact), 5, Some(3.0)))
+                .unwrap();
+            tx.send((Command::Pause(true), 6, None)).unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 6
+                        && !s.playing
+                        && !s.seeking
+                        && s.position.is_some_and(|t| (9.0..9.5).contains(&t))
+                },
+                ext,
+            )?;
 
             drop(tx);
             worker.join().unwrap();
