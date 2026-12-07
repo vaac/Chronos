@@ -196,7 +196,7 @@ impl App {
         let was_playing = self.mpv.is_playing;
 
         if was_playing {
-            self.mpv.toggle_pause();
+            self.mpv.set_pause(true);
         }
 
         let Some(path) = FileDialog::new()
@@ -204,6 +204,9 @@ impl App {
             .set_file_name("capture.png")
             .save_file()
         else {
+            if was_playing {
+                self.mpv.set_pause(false);
+            }
             return;
         };
 
@@ -221,7 +224,7 @@ impl App {
         }
 
         if was_playing {
-            self.mpv.toggle_pause();
+            self.mpv.set_pause(false);
         }
     }
 
@@ -344,20 +347,6 @@ impl App {
         let hk = self.config.hotkeys.clone();
         let mut zoom_req: Option<f32> = None;
         ui.input(|i| {
-            if self.mpv.is_loaded && self.chapters.store.available() {
-                if i.key_pressed(hk.add_chapter) {
-                    self.add_chapter();
-                }
-                if i.key_pressed(hk.previous_chapter) {
-                    self.navigate_chapter(false);
-                }
-                if i.key_pressed(hk.next_chapter) {
-                    self.navigate_chapter(true);
-                }
-                if i.key_pressed(hk.toggle_chapter_range) {
-                    self.toggle_chapter_range();
-                }
-            }
             if i.key_pressed(hk.play_pause) {
                 self.mpv.toggle_pause();
             }
@@ -393,6 +382,8 @@ impl App {
                 if i.key_pressed(hk.zoom_double) { zoom_req = Some(2.0); }
             }
         });
+
+        self.chapter_shortcuts(ui, &hk);
 
         if let Some(s) = zoom_req {
             self.apply_zoom_key(ui.ctx(), s);
@@ -803,6 +794,8 @@ impl App {
                             ui.separator();
                             ui.add_enabled_ui(loaded, |ui| self.ui_convenient_buttons(ui));
                         });
+                        ui.separator();
+                        self.chapter_panel(ui);
                     });
             });
         self.panel_h = r.response.rect.height();
@@ -864,6 +857,11 @@ impl App {
             return;
         };
 
+        // Pointer input must schedule a new software-cursor paint even
+        // when a paused player has no frame to present.
+        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            ui.request_repaint();
+        }
         ui.set_cursor_icon(egui::CursorIcon::None);
         let painter = ui.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
@@ -886,11 +884,10 @@ impl eframe::App for App {
 
         self.handle_ipc(ui);
 
-        self.handle_shortcuts(ui);
-
         self.handle_drag_and_drop(ui);
 
         self.update(ui);
+        self.handle_shortcuts(ui);
 
         self.ui_menu_bar(ui);
 
@@ -919,7 +916,7 @@ impl eframe::App for App {
             }
         }
 
-        self.config.volume = self.mpv.get_volume();
+        self.config.volume = self.mpv.volume;
         if let Err(e) = self.config.save() {
             log::error!("Couldn't save config file: {:?}", e);
         }

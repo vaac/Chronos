@@ -10,6 +10,15 @@ const ACTIONS: &[(&str, &str)] = &[
     ("frame_step", "Frame Step"),
     ("frame_back_step", "Frame Back Step"),
     ("seek_marker", "Seek to Marker"),
+    ("open_chapters", "Open Chapter List"),
+    (
+        "set_selected_seek_start",
+        "Set Selected Chapter as Seek Start",
+    ),
+    (
+        "set_current_seek_start",
+        "Set Current Position as Seek Start",
+    ),
     ("add_chapter", "Add Chapter"),
     ("previous_chapter", "Previous Chapter"),
     ("next_chapter", "Next Chapter"),
@@ -54,6 +63,9 @@ fn get_key(hotkeys: &HotkeyConfig, action: &str) -> egui::Key {
         "frame_step" => hotkeys.frame_step,
         "frame_back_step" => hotkeys.frame_back_step,
         "seek_marker" => hotkeys.seek_marker,
+        "open_chapters" => hotkeys.open_chapters,
+        "set_selected_seek_start" => hotkeys.set_selected_seek_start,
+        "set_current_seek_start" => hotkeys.set_current_seek_start,
         "add_chapter" => hotkeys.add_chapter,
         "previous_chapter" => hotkeys.previous_chapter,
         "next_chapter" => hotkeys.next_chapter,
@@ -77,6 +89,9 @@ fn set_key(hotkeys: &mut HotkeyConfig, action: &str, key: egui::Key) {
         "frame_step" => hotkeys.frame_step = key,
         "frame_back_step" => hotkeys.frame_back_step = key,
         "seek_marker" => hotkeys.seek_marker = key,
+        "open_chapters" => hotkeys.open_chapters = key,
+        "set_selected_seek_start" => hotkeys.set_selected_seek_start = key,
+        "set_current_seek_start" => hotkeys.set_current_seek_start = key,
         "add_chapter" => hotkeys.add_chapter = key,
         "previous_chapter" => hotkeys.previous_chapter = key,
         "next_chapter" => hotkeys.next_chapter = key,
@@ -201,6 +216,10 @@ impl ConfigWindow {
                             }
                         });
                 });
+                ui.checkbox(
+                    &mut config.hide_chapters_before_start,
+                    "Hide chapters before seek start",
+                );
                 ui.separator();
                 ui.add_visible(
                     self.capturing.is_some(),

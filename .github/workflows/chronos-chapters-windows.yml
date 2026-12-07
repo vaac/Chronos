@@ -31,7 +31,7 @@ jobs:
         shell: pwsh
         run: |
           $env:Path = "$env:GITHUB_WORKSPACE\lib\ffmpeg\bin;$env:GITHUB_WORKSPACE\lib\mpv;$env:Path"
-          cargo test --release --locked
+          cargo test --release --locked -- --include-ignored
 
       - name: Build and test both setup modes
         shell: pwsh

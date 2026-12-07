@@ -1,75 +1,63 @@
 use super::recording_duration::RecordingDuration;
+use super::render_context::{GpuRenderContext, MpvError};
+use crate::chapters::SeekStart;
 use crate::config::AppConfig;
-use crate::video::render_context::GpuRenderContext;
-use crate::video::render_context::MpvError;
-use libmpv2::Mpv;
+use libmpv2::{Mpv, events::Event};
+use std::cell::Cell;
 use std::ffi::{CStr, c_void};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const INIT_W: u32 = 1920;
 const INIT_H: u32 = 1080;
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub enum ManagerError {
-    MpvInit(String),
-    RenderContext(MpvError),
-}
-
-impl std::fmt::Display for ManagerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ManagerError::MpvInit(msg) => write!(f, "mpv init failed: {msg}"),
-            ManagerError::RenderContext(e) => write!(f, "render context failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ManagerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ManagerError::RenderContext(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<MpvError> for ManagerError {
-    fn from(e: MpvError) -> Self {
-        ManagerError::RenderContext(e)
-    }
-}
-
-#[derive(Debug)]
-pub enum MpvCommand {
-    LoadFile(String),
-    Seek(f64),
-    SetVolume(u32),
-    SetPause(bool),
+enum Command {
+    Load(String),
+    Close,
+    Seek(f64, SeekKind),
+    Pause(bool),
     TogglePause,
-    SetMute(bool),
-    ToggleMute,
+    Volume(u32),
+    Mute(bool),
+    FrameStep,
+    FrameBackStep,
 }
+
+enum SeekKind {
+    Exact,
+    Keyframes,
+    Relative,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Playback {
+    revision: u64,
+    position: Option<f64>,
+    dimensions: Option<(u32, u32)>,
+    duration: f64,
+    loaded: bool,
+    playing: bool,
+    seekable: bool,
+    seeking: bool,
+    muted: bool,
+    volume: u32,
+}
+
+type Request = (Command, u64, Option<f64>);
 
 pub struct MpvManager {
-    pub render_ctx: GpuRenderContext,
-    pub mpv: Mpv,
-
-    cmd_tx: Sender<MpvCommand>,
-    cmd_rx: Receiver<MpvCommand>,
-
-    vid_w: u32,
-    vid_h: u32,
+    // Keep mpv alive until the OpenGL render context is freed.
+    render_ctx: GpuRenderContext,
+    _mpv: Arc<Mpv>,
+    commands: Sender<Request>,
+    snapshot: Arc<Mutex<Playback>>,
+    revision: Cell<u64>,
 
     pub marker_time: f64,
     pub duration: f64,
     pub current_time: f64,
-    pub range_start: Option<f64>,
-    back_step_from: std::cell::Cell<Option<f64>>,
-    recording: Option<RecordingDuration>,
+    pub seek_start: SeekStart,
 
     pub is_loaded: bool,
     pub is_playing: bool,
@@ -82,39 +70,54 @@ impl MpvManager {
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
         config: &AppConfig,
         egui_ctx: egui::Context,
-    ) -> Result<Self, ManagerError> {
-        let mpv = Mpv::with_initializer(|init| {
-            init.set_property("vo", "libmpv")?;
-            init.set_property("hwdec", "no")?;
-            init.set_property("volume-max", "100")?;
-            init.set_property("keep-open", "yes")?;
-            // Keep mpv's presentation wait short enough for pointer-driven paints.
-            init.set_property("video-timing-offset", 0.005_f64)?;
-            Ok(())
-        })
-        .expect("mpv initialize failed");
+    ) -> Result<Self, MpvError> {
+        let mpv = Arc::new(
+            Mpv::with_initializer(|init| {
+                init.set_property("vo", "libmpv")?;
+                init.set_property("hwdec", "no")?;
+                init.set_property("volume-max", "100")?;
+                init.set_property("keep-open", "yes")?;
+                init.set_property("video-timing-offset", 0.005_f64)?;
+                Ok(())
+            })
+            .expect("mpv initialize failed"),
+        );
 
-        let render_ctx = GpuRenderContext::new(&mpv, egui_ctx, get_proc_address, INIT_W, INIT_H)
-            .expect("gpu render context created failed");
-
-        mpv.set_property("volume", Self::ui_to_mpv_vol(config.volume))
-            .ok();
-
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let render_ctx =
+            GpuRenderContext::new(&mpv, egui_ctx.clone(), get_proc_address, INIT_W, INIT_H)?;
+        let (commands, requests) = mpsc::channel();
+        let snapshot = Arc::new(Mutex::new(Playback {
+            volume: config.volume,
+            ..Playback::default()
+        }));
+        let worker_mpv = Arc::clone(&mpv);
+        let worker_snapshot = Arc::clone(&snapshot);
+        let initial_volume = config.volume;
+        std::thread::spawn(move || {
+            worker_mpv
+                .set_property("volume", ui_to_mpv_vol(initial_volume))
+                .ok();
+            PlaybackWorker {
+                mpv: &worker_mpv,
+                recording: None,
+                awaiting_restart: false,
+                opening: false,
+                back_step: None,
+                revision: 0,
+            }
+            .run(requests, worker_snapshot, egui_ctx);
+        });
 
         Ok(Self {
-            mpv,
             render_ctx,
-            cmd_tx,
-            cmd_rx,
-            vid_w: INIT_W,
-            vid_h: INIT_H,
+            _mpv: mpv,
+            commands,
+            snapshot,
+            revision: Cell::new(0),
             marker_time: 0.0,
             duration: 0.0,
             current_time: 0.0,
-            range_start: None,
-            back_step_from: std::cell::Cell::new(None),
-            recording: None,
+            seek_start: SeekStart::default(),
             is_loaded: false,
             is_playing: false,
             is_muted: false,
@@ -122,259 +125,524 @@ impl MpvManager {
         })
     }
 
-    // ── command channel ──────────────────────────────────────────────────
-
-    pub fn sender(&self) -> Sender<MpvCommand> {
-        self.cmd_tx.clone()
+    fn send(&self, command: Command) {
+        self.revision.set(self.revision.get() + 1);
+        let _ = self
+            .commands
+            .send((command, self.revision.get(), self.range_start()));
     }
 
-    // ── direct api ──────────────────────────────────────────────────────────
+    fn reset_media(&mut self) {
+        self.seek_start = SeekStart::default();
+        self.is_loaded = false;
+        self.current_time = 0.0;
+        self.duration = 0.0;
+    }
 
     pub fn load_file(&mut self, path: &str) {
-        if path.is_empty() {
-            return;
-        }
-
-        let at_eof = self
-            .mpv
-            .get_property::<bool>("eof_reached")
-            .unwrap_or(false);
-        if at_eof {
-            self.mpv.set_property("pause", false).ok();
-        }
-
-        self.back_step_from.set(None);
-        self.range_start = None;
-        self.recording = None;
-        self.duration = 0.0;
-        let extension = std::path::Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("");
-        let matroska = extension.eq_ignore_ascii_case("mkv");
-        let watch = !path.contains("://")
-            && (matroska
-                || extension.eq_ignore_ascii_case("ts")
-                || extension.eq_ignore_ascii_case("m2ts"));
-        let loaded = self
-            .mpv
-            .command("loadfile", &[path, "replace", "0", "start=0"]);
-        if loaded.is_ok() && watch {
-            self.recording = Some(RecordingDuration::watch(path.to_owned(), matroska));
+        if !path.is_empty() {
+            self.reset_media();
+            self.send(Command::Load(path.to_owned()));
         }
     }
 
     pub fn close_file(&mut self) {
-        self.back_step_from.set(None);
-        self.range_start = None;
-        self.recording = None;
-        self.duration = 0.0;
-        self.mpv.command("stop", &[]).ok();
+        self.reset_media();
+        self.send(Command::Close);
     }
 
-    pub fn seek(&self, secs: f64) {
-        if self.range_start.is_some() || (secs > 0.0 && self.recording.is_some()) {
-            let position = self
-                .mpv
-                .get_property::<f64>("time-pos")
-                .unwrap_or(self.current_time);
-            self.seek_absolute(position + secs);
-            return;
+    pub fn range_start(&self) -> Option<f64> {
+        self.seek_start.active().map(|anchor| anchor.seconds())
+    }
+
+    pub fn valid_position(&self) -> Option<f64> {
+        // Invalidate the cached position immediately when a new seek is queued,
+        // even if the worker has not received that seek yet.
+        let state = *self.snapshot.lock().unwrap();
+        if self.is_loaded
+            && state.revision == self.revision.get()
+            && state.loaded
+            && state.seekable
+            && !state.seeking
+        {
+            state.position
+        } else {
+            None
         }
-        let s = secs.to_string();
-        self.mpv.command("seek", &[&s, "relative+exact"]).ok();
     }
 
-    pub fn seek_absolute(&self, secs: f64) {
-        self.back_step_from.set(None);
-        let target = secs.max(self.range_start.unwrap_or(0.0));
-        if self.reopen_for_seek(target) {
-            return;
-        }
-        let s = target.to_string();
-        self.mpv.command("seek", &[&s, "absolute+exact"]).ok();
+    pub fn seek(&self, seconds: f64) {
+        self.send(Command::Seek(seconds, SeekKind::Relative));
     }
 
-    fn reopen_for_seek(&self, target: f64) -> bool {
-        self.recording
-            .as_ref()
-            .is_some_and(|recording| recording.reopen_for_seek(&self.mpv, target))
+    pub fn seek_absolute(&self, seconds: f64) {
+        self.send(Command::Seek(seconds, SeekKind::Exact));
     }
 
-    pub fn seek_keyframes(&self, secs: f64) {
-        if self.range_start.is_some() {
-            self.seek_absolute(secs);
-            return;
-        }
-        if self.reopen_for_seek(secs) {
-            return;
-        }
-        let s = secs.to_string();
-        self.mpv.command("seek", &[&s, "absolute+keyframes+exact"]).ok();
+    pub fn seek_keyframes(&self, seconds: f64) {
+        self.send(Command::Seek(seconds, SeekKind::Keyframes));
     }
 
-    pub fn seek_start(&mut self) {
+    pub fn seek_start(&self) {
         self.seek_absolute(0.0);
     }
 
-    pub fn seek_end(&mut self) {
+    pub fn seek_end(&self) {
         if self.duration > 0.0 {
-            self.seek_absolute((self.duration - 0.1).max(0.0));
+            self.seek_absolute(self.duration - 0.1);
         }
     }
 
     pub fn toggle_pause(&self) {
-        let at_eof = self
-            .mpv
-            .get_property::<bool>("eof-reached")
-            .unwrap_or(false);
-        if at_eof {
-            self.seek_absolute(0.0);
-            self.mpv.set_property("pause", false).ok();
-        } else {
-            let paused = self.mpv.get_property::<bool>("pause").unwrap_or(false);
-            self.mpv.set_property("pause", !paused).ok();
-        }
+        self.send(Command::TogglePause);
     }
 
-    pub fn set_pause(&self, paused: bool) {
-        self.mpv.set_property("pause", paused).ok();
+    pub fn set_pause(&self, pause: bool) {
+        self.send(Command::Pause(pause));
     }
 
-    pub fn get_volume(&self) -> u32 {
-        let raw = self.mpv.get_property::<f64>("volume").unwrap_or(40.0);
-        Self::mpv_to_ui_vol(raw)
-    }
-
-    pub fn set_volume(&self, vol: u32) {
-        self.mpv
-            .set_property("volume", Self::ui_to_mpv_vol(vol))
-            .ok();
+    pub fn set_volume(&mut self, volume: u32) {
+        self.volume = volume.min(100);
+        self.send(Command::Volume(volume));
     }
 
     pub fn toggle_mute(&mut self) {
-        let muted = self.mpv.get_property::<bool>("mute").unwrap_or(false);
-        let new_muted = !muted;
-        self.mpv.set_property("mute", new_muted).ok();
-        self.is_muted = new_muted;
+        self.set_mute(!self.is_muted);
     }
 
     pub fn frame_step(&self) {
-        let paused = self.mpv.get_property::<bool>("pause").unwrap_or(true);
-        if paused {
-            self.mpv.command("frame-step", &[]).ok();
-        }
+        self.send(Command::FrameStep);
     }
 
     pub fn frame_back_step(&self) {
-        if let Some(start) = self.range_start {
-            let position = self
-                .mpv
-                .get_property::<f64>("time-pos")
-                .unwrap_or(self.current_time);
-            if position <= start {
-                self.seek_absolute(start);
-                return;
-            }
-            self.back_step_from.set(Some(position));
-        }
-        let was_playing = !self.mpv.get_property::<bool>("pause").unwrap_or(true);
-        self.mpv.command("frame-back-step", &[]).ok();
-        if was_playing {
-            self.mpv.set_property("pause", false).ok();
-        }
+        self.send(Command::FrameBackStep);
     }
 
-    pub fn set_mute(&self, muted: bool) {
-        self.mpv.set_property("mute", muted).ok();
+    pub fn set_mute(&mut self, muted: bool) {
+        self.is_muted = muted;
+        self.send(Command::Mute(muted));
     }
 
-    // ── Get state ──────────────────────────────────────────────────────────────
-
-    /// sync current state
-    fn sync_state(&mut self) {
-        self.is_loaded = !self.mpv.get_property::<bool>("idle-active").unwrap_or(true);
-        let position = self.mpv.get_property::<f64>("time-pos").ok();
-        self.current_time = position.unwrap_or(0.0);
-        if let (Some(from), Some(t)) = (self.back_step_from.get(), position) {
-            if t != from {
-                self.back_step_from.set(None);
-                if self.range_start.is_some_and(|start| t < start) {
-                    self.seek_start();
-                }
-            }
-        }
-        self.duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);
-        if self.is_loaded {
-            if let Some(recording) = &mut self.recording {
-                self.duration = self.duration.max(recording.latest());
-            }
-        }
-        self.is_playing = !self.mpv.get_property::<bool>("pause").unwrap_or(false);
-        self.is_muted = self.mpv.get_property::<bool>("mute").unwrap_or(false);
-        self.volume = {
-            let raw = self.mpv.get_property::<f64>("volume").unwrap_or(40.0);
-            Self::mpv_to_ui_vol(raw)
-        };
-    }
-
-    /// Get current video size
     pub fn video_size(&self) -> egui::Vec2 {
-        egui::Vec2::new(self.vid_w as f32, self.vid_h as f32)
+        egui::vec2(self.render_ctx.width as f32, self.render_ctx.height as f32)
     }
 
     pub fn update_frame(&mut self) {
-        self.sync_video_size();
-        self.sync_state();
-        self.render_ctx.render_frame();
+        let state = *self.snapshot.lock().unwrap();
+        let current = state.revision == self.revision.get();
+        if current {
+            self.is_loaded = state.loaded;
+            self.current_time = state.position.unwrap_or(0.0);
+            self.duration = state.duration;
+            self.is_playing = state.playing;
+            self.is_muted = state.muted;
+            self.volume = state.volume;
+        }
+        self.render_ctx
+            .render_frame(state.dimensions, current && state.playing && !state.seeking);
     }
 
-    /// The OpenGL texture ID that holds the latest rendered video frame.
     pub fn video_texture_id(&self) -> u32 {
-        self.render_ctx.fbo_tex
+        if self.is_loaded {
+            self.render_ctx.fbo_tex
+        } else {
+            0
+        }
+    }
+}
+
+struct PlaybackWorker<'a> {
+    mpv: &'a Mpv,
+    recording: Option<RecordingDuration>,
+    awaiting_restart: bool,
+    opening: bool,
+    back_step: Option<(f64, f64)>,
+    revision: u64,
+}
+
+impl PlaybackWorker<'_> {
+    fn run(
+        &mut self,
+        requests: Receiver<Request>,
+        snapshot: Arc<Mutex<Playback>>,
+        ctx: egui::Context,
+    ) {
+        let mut last_report = None;
+        let mut wait = Duration::from_millis(100);
+        loop {
+            let request = requests.recv_timeout(wait);
+            let started = Instant::now();
+            self.collect_events();
+            match request {
+                Ok((command, revision, boundary)) => {
+                    self.revision = revision;
+                    self.handle(command, boundary);
+                    self.collect_events();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let state = self.read_state();
+            let mut shared = snapshot.lock().unwrap();
+            let changed = *shared != state;
+            *shared = state;
+            drop(shared);
+            if changed {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            if started.elapsed() >= Duration::from_millis(25)
+                && last_report.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
+            {
+                log::debug!("mpv control/state took {:?}", started.elapsed());
+                last_report = Some(Instant::now());
+            }
+            wait = Duration::from_millis(if state.loaded && (state.playing || state.seeking) {
+                25
+            } else {
+                100
+            });
+        }
     }
 
-    // ── Private ──────────────────────────────────────────────────────────
-
-    fn ui_to_mpv_vol(ui_vol: u32) -> f64 {
-        ((ui_vol as f64 / 100.0).sqrt() * 100.0).min(100.0)
-    }
-
-    fn mpv_to_ui_vol(mpv_vol: f64) -> u32 {
-        ((mpv_vol / 100.0).powi(2) * 100.0).round() as u32
-    }
-
-    /// Process commands
-    fn drain_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
-            match cmd {
-                MpvCommand::LoadFile(path) => self.load_file(&path),
-                MpvCommand::Seek(secs) => self.seek(secs),
-                MpvCommand::SetVolume(v) => self.set_volume(v),
-                MpvCommand::SetPause(p) => self.set_pause(p),
-                MpvCommand::TogglePause => self.toggle_pause(),
-                MpvCommand::SetMute(m) => self.set_mute(m),
-                MpvCommand::ToggleMute => self.toggle_mute(),
+    fn collect_events(&mut self) {
+        while let Some(event) = self.mpv.wait_event(0.0) {
+            match event {
+                Ok(Event::StartFile) => self.awaiting_restart = true,
+                Ok(Event::FileLoaded) => self.opening = false,
+                Ok(Event::PlaybackRestart | Event::EndFile(_)) => self.awaiting_restart = false,
+                Err(error) => {
+                    self.opening = false;
+                    self.awaiting_restart = false;
+                    log::debug!("mpv event failed: {error}");
+                }
+                _ => {}
             }
         }
     }
 
-    /// Resize the render context to match the video's reported dimensions.
-    fn sync_video_size(&mut self) {
-        let w = self
-            .mpv
-            .get_property::<i64>("width")
-            .unwrap_or(INIT_W as i64);
-        let h = self
-            .mpv
-            .get_property::<i64>("height")
-            .unwrap_or(INIT_H as i64);
-
-        // Guard against degenerate sizes (e.g. during seek or before first frame).
-        if w > 0 && h > 0 {
-            self.render_ctx.resize(w as u32, h as u32);
-            self.vid_w = w as u32;
-            self.vid_h = h as u32;
+    fn handle(&mut self, command: Command, boundary: Option<f64>) {
+        let mpv = self.mpv;
+        match command {
+            Command::Load(path) => {
+                self.back_step = None;
+                self.recording = None;
+                if mpv.get_property::<bool>("eof-reached").unwrap_or(false) {
+                    mpv.set_property("pause", false).ok();
+                }
+                self.awaiting_restart = mpv
+                    .command("loadfile", &[&path, "replace", "0", "start=0"])
+                    .is_ok();
+                self.opening = self.awaiting_restart;
+                if self.awaiting_restart
+                    && let Some(matroska) = recording_kind(&path)
+                {
+                    self.recording = Some(RecordingDuration::watch(path, matroska));
+                }
+            }
+            Command::Close => {
+                mpv.command("stop", &[]).ok();
+                self.awaiting_restart = false;
+                self.opening = false;
+                self.back_step = None;
+                self.recording = None;
+            }
+            Command::Seek(seconds, kind) => self.seek(seconds, kind, boundary),
+            Command::Pause(paused) => {
+                mpv.set_property("pause", paused).ok();
+            }
+            Command::TogglePause => {
+                if mpv.get_property::<bool>("eof-reached").unwrap_or(false) {
+                    self.seek(0.0, SeekKind::Exact, boundary);
+                    mpv.set_property("pause", false).ok();
+                } else {
+                    let paused = mpv.get_property::<bool>("pause").unwrap_or(false);
+                    mpv.set_property("pause", !paused).ok();
+                }
+            }
+            Command::Volume(volume) => {
+                mpv.set_property("volume", ui_to_mpv_vol(volume)).ok();
+            }
+            Command::Mute(muted) => {
+                mpv.set_property("mute", muted).ok();
+            }
+            Command::FrameStep => {
+                if mpv.get_property::<bool>("pause").unwrap_or(true) {
+                    mpv.command("frame-step", &[]).ok();
+                }
+            }
+            Command::FrameBackStep => {
+                self.back_step = None;
+                if let Some(start) = boundary {
+                    let Ok(position) = mpv.get_property::<f64>("time-pos") else {
+                        return;
+                    };
+                    if position <= start {
+                        return;
+                    }
+                    self.back_step = Some((position, start));
+                }
+                let was_playing = !mpv.get_property::<bool>("pause").unwrap_or(true);
+                if mpv.command("frame-back-step", &[]).is_err() {
+                    self.back_step = None;
+                }
+                if was_playing {
+                    mpv.set_property("pause", false).ok();
+                }
+            }
         }
+    }
+
+    fn seek(&mut self, seconds: f64, kind: SeekKind, boundary: Option<f64>) {
+        self.back_step = None;
+        let mut target = seconds;
+        let flags = match kind {
+            SeekKind::Relative
+                if boundary.is_some() || (seconds > 0.0 && self.recording.is_some()) =>
+            {
+                let Ok(position) = self.mpv.get_property::<f64>("time-pos") else {
+                    return;
+                };
+                target = position + seconds;
+                "absolute+exact"
+            }
+            SeekKind::Relative => "relative+exact",
+            SeekKind::Keyframes if boundary.is_none() => "absolute+keyframes+exact",
+            _ => "absolute+exact",
+        };
+        if flags != "relative+exact" {
+            target = target.max(boundary.unwrap_or(0.0));
+            if self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.reopen_for_seek(self.mpv, target))
+            {
+                self.awaiting_restart = true;
+                return;
+            }
+        }
+        if self
+            .mpv
+            .command("seek", &[&target.to_string(), flags])
+            .is_ok()
+        {
+            self.awaiting_restart = true;
+        }
+    }
+
+    fn read_state(&mut self) -> Playback {
+        let mpv = self.mpv;
+        let loaded = !self.opening && !mpv.get_property::<bool>("idle-active").unwrap_or(true);
+        let mut position = mpv
+            .get_property::<f64>("time-pos")
+            .ok()
+            .filter(|position| position.is_finite() && *position >= 0.0);
+        let mut seeking =
+            self.awaiting_restart || mpv.get_property::<bool>("seeking").unwrap_or(false);
+        if let (Some((previous, start)), Some(time)) = (self.back_step, position)
+            && time != previous
+        {
+            self.back_step = None;
+            if time < start {
+                self.seek(start, SeekKind::Exact, Some(start));
+                position = Some(start);
+                seeking = true;
+            }
+        }
+        let mut duration = mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        if loaded && let Some(recording) = &mut self.recording {
+            duration = duration.max(recording.latest());
+        }
+        let dimensions = (|| {
+            let width = u32::try_from(mpv.get_property::<i64>("width").ok()?).ok()?;
+            let height = u32::try_from(mpv.get_property::<i64>("height").ok()?).ok()?;
+            (width > 0 && height > 0).then_some((width, height))
+        })();
+        Playback {
+            revision: self.revision,
+            position,
+            dimensions,
+            duration,
+            loaded,
+            playing: loaded && !mpv.get_property::<bool>("pause").unwrap_or(true),
+            seekable: mpv.get_property::<bool>("seekable").unwrap_or(false),
+            seeking,
+            muted: mpv.get_property::<bool>("mute").unwrap_or(false),
+            volume: mpv_to_ui_vol(mpv.get_property::<f64>("volume").unwrap_or(40.0)),
+        }
+    }
+}
+
+fn recording_kind(path: &str) -> Option<bool> {
+    if path.contains("://") {
+        return None;
+    }
+    let extension = std::path::Path::new(path).extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("mkv") {
+        Some(true)
+    } else if extension.eq_ignore_ascii_case("ts") || extension.eq_ignore_ascii_case("m2ts") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn ui_to_mpv_vol(volume: u32) -> f64 {
+    ((volume as f64 / 100.0).sqrt() * 100.0).min(100.0)
+}
+
+fn mpv_to_ui_vol(volume: f64) -> u32 {
+    ((volume / 100.0).powi(2) * 100.0).round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Result, ensure};
+    use std::io::Write;
+
+    fn wait_for(
+        snapshot: &Mutex<Playback>,
+        condition: impl Fn(Playback) -> bool,
+        label: &str,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = *snapshot.lock().unwrap();
+            if condition(state) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{label}: loaded={}, position={:?}, duration={}, seeking={}",
+                state.loaded,
+                state.position,
+                state.duration,
+                state.seeking
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264 on PATH"]
+    fn worker_seeks_while_paused_in_finished_and_growing_media() -> Result<()> {
+        ffmpeg_next::init()?;
+        let dir = std::env::temp_dir().join(format!("chronos-paused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+
+        for ext in ["mp4", "mkv", "ts"] {
+            let full = dir.join(format!("full.{ext}"));
+            let mut ffmpeg = std::process::Command::new("ffmpeg");
+            ffmpeg.args([
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=10",
+                "-t",
+                "40",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "10",
+            ]);
+            if ext == "mkv" {
+                ffmpeg.args(["-live", "1"]);
+            }
+            ensure!(
+                ffmpeg.arg(&full).status()?.success(),
+                "Generating {ext} fixture"
+            );
+            let bytes = std::fs::read(full)?;
+            let cut = if ext == "mp4" {
+                bytes.len()
+            } else {
+                bytes.len() * 3 / 4
+            };
+            let media = dir.join(format!("play.{ext}"));
+            let mut source = std::fs::File::create(&media)?;
+            source.write_all(&bytes[..cut])?;
+            source.flush()?;
+
+            let (tx, rx) = mpsc::channel();
+            let snapshot = Arc::new(Mutex::new(Playback::default()));
+            let state = Arc::clone(&snapshot);
+            let mpv = Mpv::with_initializer(|init| {
+                init.set_property("vo", "null")?;
+                init.set_property("ao", "null")?;
+                init.set_property("pause", true)?;
+                init.set_property("keep-open", true)
+            })?;
+            let worker = std::thread::spawn(move || {
+                PlaybackWorker {
+                    mpv: &mpv,
+                    recording: None,
+                    awaiting_restart: false,
+                    opening: false,
+                    back_step: None,
+                    revision: 0,
+                }
+                .run(rx, state, egui::Context::default());
+            });
+            tx.send((Command::Load(media.to_string_lossy().into_owned()), 1, None))
+                .unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 1
+                        && s.loaded
+                        && s.position.is_some()
+                        && s.seekable
+                        && !s.seeking
+                        && !s.playing
+                },
+                ext,
+            )?;
+
+            tx.send((Command::Seek(0.0, SeekKind::Exact), 2, Some(3.0)))
+                .unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 2
+                        && !s.seeking
+                        && !s.playing
+                        && s.position.is_some_and(|t| (t - 3.0).abs() <= 0.11)
+                },
+                ext,
+            )?;
+
+            if cut < bytes.len() {
+                source.write_all(&bytes[cut..])?;
+                source.flush()?;
+                wait_for(&snapshot, |s| s.duration >= 39.0, ext)?;
+            }
+            tx.send((Command::Seek(37.0, SeekKind::Exact), 3, Some(3.0)))
+                .unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 3
+                        && !s.seeking
+                        && !s.playing
+                        && s.position.is_some_and(|t| (t - 37.0).abs() <= 0.11)
+                },
+                ext,
+            )?;
+            tx.send((Command::Pause(false), 4, None)).unwrap();
+            wait_for(&snapshot, |s| s.revision == 4 && s.playing, ext)?;
+            tx.send((Command::Pause(true), 5, None)).unwrap();
+            wait_for(&snapshot, |s| s.revision == 5 && !s.playing, ext)?;
+
+            drop(tx);
+            worker.join().unwrap();
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

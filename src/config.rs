@@ -7,6 +7,12 @@ const CONFIG_FILE: &str = "config.json";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct HotkeyConfig {
+    #[serde(default = "hotkey_set_current_seek_start")]
+    pub set_current_seek_start: egui::Key,
+    #[serde(default = "hotkey_set_selected_seek_start")]
+    pub set_selected_seek_start: egui::Key,
+    #[serde(default = "hotkey_open_chapters")]
+    pub open_chapters: egui::Key,
     #[serde(default = "hotkey_toggle_chapter_range")]
     pub toggle_chapter_range: egui::Key,
     #[serde(default = "hotkey_next_chapter")]
@@ -46,6 +52,9 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            open_chapters: hotkey_open_chapters(),
+            set_selected_seek_start: hotkey_set_selected_seek_start(),
+            set_current_seek_start: hotkey_set_current_seek_start(),
             add_chapter: hotkey_add_chapter(),
             previous_chapter: hotkey_previous_chapter(),
             next_chapter: hotkey_next_chapter(),
@@ -65,6 +74,18 @@ impl Default for HotkeyConfig {
             zoom_double: hotkey_zoom_double(),
         }
     }
+}
+
+fn hotkey_open_chapters() -> egui::Key {
+    egui::Key::L
+}
+
+fn hotkey_set_selected_seek_start() -> egui::Key {
+    egui::Key::B
+}
+
+fn hotkey_set_current_seek_start() -> egui::Key {
+    egui::Key::S
 }
 
 fn hotkey_add_chapter() -> egui::Key {
@@ -153,6 +174,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub cursor_mode: CursorMode,
     #[serde(default)]
+    pub hide_chapters_before_start: bool,
+    #[serde(default)]
     pub hotkeys: HotkeyConfig,
 }
 
@@ -166,6 +189,7 @@ impl Default for AppConfig {
             is_maximized: false,
             volume: volume(),
             cursor_mode: CursorMode::default(),
+            hide_chapters_before_start: false,
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -221,6 +245,9 @@ impl AppConfig {
                 .filter_map(|v| serde_json::from_value(v.clone()).ok())
                 .collect();
             for (name, default) in [
+                ("open_chapters", hotkey_open_chapters()),
+                ("set_selected_seek_start", hotkey_set_selected_seek_start()),
+                ("set_current_seek_start", hotkey_set_current_seek_start()),
                 ("add_chapter", hotkey_add_chapter()),
                 ("previous_chapter", hotkey_previous_chapter()),
                 ("next_chapter", hotkey_next_chapter()),
@@ -264,9 +291,17 @@ mod chapter_shortcut_tests {
 
     #[test]
     fn preserve_custom_keys_when_adding_chapter_defaults() {
-        let config = AppConfig::parse(r#"{"hotkeys":{"mute":"C"}}"#).unwrap();
+        let config =
+            AppConfig::parse(r#"{"hotkeys":{"mute":"C","add_chapter":"L","next_chapter":"S"}}"#)
+                .unwrap();
         assert_eq!(config.hotkeys.mute, egui::Key::C);
-        assert_ne!(config.hotkeys.add_chapter, config.hotkeys.mute);
+        assert_eq!(config.hotkeys.add_chapter, egui::Key::L);
+        assert_ne!(config.hotkeys.open_chapters, config.hotkeys.add_chapter);
+        assert_ne!(
+            config.hotkeys.set_current_seek_start,
+            config.hotkeys.next_chapter
+        );
+        assert!(!config.hide_chapters_before_start);
         let reloaded = AppConfig::parse(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(config.hotkeys.add_chapter, reloaded.hotkeys.add_chapter);
     }
@@ -280,7 +315,9 @@ fn cursor_mode_defaults_and_round_trips() {
     assert_eq!(config.volume, 25);
 
     config.cursor_mode = CursorMode::Software;
+    config.hide_chapters_before_start = true;
     let saved = serde_json::to_string(&config).unwrap();
+    assert!(AppConfig::parse(&saved).unwrap().hide_chapters_before_start);
     assert_eq!(
         AppConfig::parse(&saved).unwrap().cursor_mode,
         CursorMode::Software

@@ -30,6 +30,12 @@ Chapter management works while a local recording is open, including growing MKV 
 
 From the **ファイル** menu, choose **設定** and find **Cursor Mode** in the Settings window. **System Cursor** uses the Windows pointer and is the default. **Software Cursor** draws the pointer in the Chronos window for capture setups that need it in the app image. Switching takes effect immediately. For OBS, check the selected capture source's cursor setting so you capture the pointer once.
 
+## Chapter shortcuts and seek start
+
+The bottom chapter controls open the list, save a chapter, and move to the previous or next chapter. Select a chapter name in the list, then use **Set Chapter Start**, or use **Set Start** on that row. The active chapter has a **Seek Start** badge.
+
+**Set Current Start** starts the seek range at the current playback position, including when paused. An existing chapter at the same millisecond takes precedence. Other positions are temporary and do not create chapters. **Seek Range** disables or restores the last start for the open file. Enable **Hide chapters before seek start** in Settings to hide earlier chapters from the list while the range is active.
+
 ## Build from source
 
 Use Windows x64 with Rust (MSVC toolchain), Visual Studio C++ Build Tools, LLVM and 7-Zip. The Windows workflow installs the same dependencies for CI.

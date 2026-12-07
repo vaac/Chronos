@@ -74,6 +74,78 @@ impl Chapters {
     }
 }
 
+pub fn canonical_time_ms(seconds: f64) -> u64 {
+    (seconds * 1000.0).round() as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekAnchor {
+    Chapter(u64),
+    Position(u64),
+}
+
+impl SeekAnchor {
+    pub fn at_position(seconds: f64, chapters: &[Chapter]) -> Self {
+        let ms = canonical_time_ms(seconds);
+        if chapters.iter().any(|chapter| chapter.time_ms == ms) {
+            Self::Chapter(ms)
+        } else {
+            Self::Position(ms)
+        }
+    }
+
+    pub fn time_ms(self) -> u64 {
+        match self {
+            Self::Chapter(ms) | Self::Position(ms) => ms,
+        }
+    }
+
+    pub fn seconds(self) -> f64 {
+        self.time_ms() as f64 / 1000.0
+    }
+}
+
+#[derive(Default)]
+pub struct SeekStart {
+    remembered: Option<SeekAnchor>,
+    enabled: bool,
+}
+
+impl SeekStart {
+    pub fn remembered(&self) -> Option<SeekAnchor> {
+        self.remembered
+    }
+
+    pub fn active(&self) -> Option<SeekAnchor> {
+        self.remembered.filter(|_| self.enabled)
+    }
+
+    pub fn activate(&mut self, anchor: SeekAnchor) {
+        self.remembered = Some(anchor);
+        self.enabled = true;
+    }
+
+    pub fn disable(&mut self) {
+        self.enabled = false;
+    }
+
+    pub fn promote_chapter(&mut self, ms: u64) {
+        if self.remembered == Some(SeekAnchor::Position(ms)) {
+            self.remembered = Some(SeekAnchor::Chapter(ms));
+        }
+    }
+
+    pub fn remove_chapter(&mut self, ms: u64) {
+        if self.remembered == Some(SeekAnchor::Chapter(ms)) {
+            *self = Self::default();
+        }
+    }
+
+    pub fn chapter_visible(&self, ms: u64, hide_before_start: bool) -> bool {
+        !hide_before_start || self.active().is_none_or(|anchor| ms >= anchor.time_ms())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct SeekRange {
     pub start: f64,
@@ -98,6 +170,49 @@ impl SeekRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_position_uses_only_exact_canonical_chapter_matches() {
+        let chapters = vec![Chapter {
+            time_ms: 1234,
+            name: "Anchor".to_owned(),
+        }];
+        assert_eq!(
+            SeekAnchor::at_position(1.234_49, &chapters),
+            SeekAnchor::Chapter(1234)
+        );
+        assert_eq!(
+            SeekAnchor::at_position(1.234_51, &chapters),
+            SeekAnchor::Position(1235)
+        );
+        assert_eq!(
+            SeekAnchor::at_position(1.234, &[]),
+            SeekAnchor::Position(1234)
+        );
+    }
+
+    #[test]
+    fn seek_start_remembers_both_anchor_kinds_and_only_filters_when_active() {
+        let mut start = SeekStart::default();
+        start.activate(SeekAnchor::Position(100));
+        assert!(start.chapter_visible(99, false));
+        assert!(!start.chapter_visible(99, true));
+        assert!(start.chapter_visible(100, true));
+        start.disable();
+        assert!(start.chapter_visible(99, true));
+        assert_eq!(start.remembered(), Some(SeekAnchor::Position(100)));
+        start.activate(start.remembered().unwrap());
+        start.promote_chapter(100);
+        assert_eq!(start.active(), Some(SeekAnchor::Chapter(100)));
+        start.disable();
+        assert_eq!(start.remembered(), Some(SeekAnchor::Chapter(100)));
+        start.activate(start.remembered().unwrap());
+        start.remove_chapter(99);
+        assert_eq!(start.active(), Some(SeekAnchor::Chapter(100)));
+        start.remove_chapter(100);
+        assert_eq!(start.active(), None);
+        assert_eq!(start.remembered(), None);
+    }
 
     #[test]
     fn growing_window_preserves_absolute_positions() {

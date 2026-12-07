@@ -53,7 +53,7 @@ impl<'a> Widget for SeekbarWidget<'a> {
         );
 
         let range = SeekRange {
-            start: self.mpv.range_start.unwrap_or(0.0),
+            start: self.mpv.range_start().unwrap_or(0.0),
             end: self.mpv.duration,
         };
 

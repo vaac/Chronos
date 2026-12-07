@@ -5,6 +5,7 @@ use libmpv2_sys::{
     mpv_render_context_create, mpv_render_context_free, mpv_render_context_render,
     mpv_render_context_set_update_callback, mpv_render_context_update, mpv_render_param,
     mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE as PARAM_API_TYPE,
+    mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME as PARAM_BLOCK_FOR_TARGET_TIME,
     mpv_render_param_type_MPV_RENDER_PARAM_INVALID as PARAM_INVALID,
     mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO as PARAM_OPENGL_FBO,
     mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS as PARAM_OPENGL_INIT,
@@ -13,6 +14,7 @@ use libmpv2_sys::{
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -52,39 +54,39 @@ impl GlObjects {
     /// An active OpenGL context must exist on the current thread.
     unsafe fn new(width: u32, height: u32) -> Self {
         unsafe {
-        let mut tex = 0;
-        gl::GenTextures(1, &mut tex);
-        gl::BindTexture(gl::TEXTURE_2D, tex);
-        gl::TexImage2D(
-            gl::TEXTURE_2D,
-            0,
-            gl::RGBA8 as GLint,
-            width as GLsizei,
-            height as GLsizei,
-            0,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-            std::ptr::null(),
-        );
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as GLint);
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as GLint);
-        gl::BindTexture(gl::TEXTURE_2D, 0);
+            let mut tex = 0;
+            gl::GenTextures(1, &mut tex);
+            gl::BindTexture(gl::TEXTURE_2D, tex);
+            gl::TexImage2D(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA8 as GLint,
+                width as GLsizei,
+                height as GLsizei,
+                0,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as GLint);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as GLint);
+            gl::BindTexture(gl::TEXTURE_2D, 0);
 
-        let mut fbo = 0;
-        gl::GenFramebuffers(1, &mut fbo);
-        gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-        gl::FramebufferTexture2D(
-            gl::FRAMEBUFFER,
-            gl::COLOR_ATTACHMENT0,
-            gl::TEXTURE_2D,
-            tex,
-            0,
-        );
-        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+            let mut fbo = 0;
+            gl::GenFramebuffers(1, &mut fbo);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+            gl::FramebufferTexture2D(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                tex,
+                0,
+            );
+            gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
 
-        Self { fbo, tex }
+            Self { fbo, tex }
+        }
     }
-}
 }
 
 impl Drop for GlObjects {
@@ -108,7 +110,7 @@ struct RenderWakeup {
 unsafe extern "C" fn update_callback(cb_ctx: *mut c_void) {
     let wakeup = unsafe { &*(cb_ctx as *const RenderWakeup) };
     wakeup.pending.store(true, Ordering::Release);
-    // egui can be locked by UI code making a synchronous mpv call.
+    // Keep the foreign callback independent of egui locks.
     let _ = wakeup.repaint.try_send(());
 }
 
@@ -138,7 +140,7 @@ pub struct GpuRenderContext {
     /// Exposes the backing texture so callers can composite the video frame.
     pub fbo_tex: GLuint,
     wakeup: Box<RenderWakeup>,
-    texture_needs_redraw: bool,
+    last_slow_render: Option<Instant>,
 }
 
 impl GpuRenderContext {
@@ -216,47 +218,41 @@ impl GpuRenderContext {
             fbo_tex,
             gl,
             wakeup,
-            texture_needs_redraw: false,
+            last_slow_render: None,
         })
     }
 
-    /// Recreate the FBO when the output dimensions change.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if self.width == width && self.height == height {
-            return;
-        }
-        self.width = width;
-        self.height = height;
-
-        let gl = unsafe { GlObjects::new(width, height) };
-        self.fbo_tex = gl.tex;
-        self.gl = gl; // drops the old FBO/texture via Drop
-        self.texture_needs_redraw = true;
-    }
-
-    /// Render the next mpv frame into the internal FBO.
-    ///
-    /// Returns `true` if a frame was rendered, `false` if mpv had nothing new.
-    pub fn render_frame(&mut self) -> bool {
-        // Consume the notification before updating so a callback arriving
-        // during rendering still schedules the next frame.
+    /// Update only when mpv has a frame or the video dimensions change.
+    pub fn render_frame(&mut self, size: Option<(u32, u32)>, timed: bool) {
+        let started = Instant::now();
+        // Consume the notification before updating so callbacks arriving
+        // during rendering still schedule the next frame.
         let frame_pending = self.wakeup.pending.swap(false, Ordering::AcqRel)
             && unsafe { mpv_render_context_update(self.ctx) } & UPDATE_FRAME as u64 != 0;
-        if !frame_pending && !self.texture_needs_redraw {
-            return false;
+        let (width, height) = size.unwrap_or((self.width, self.height));
+        let resized = (width, height) != (self.width, self.height);
+        if !frame_pending && !resized {
+            return;
         }
 
+        // Keep the previous texture if the replacement cannot be rendered.
+        let replacement = resized.then(|| unsafe { GlObjects::new(width, height) });
+        let gl = replacement.as_ref().unwrap_or(&self.gl);
         let mut fbo_info = mpv_opengl_fbo {
-            fbo: self.gl.fbo as i32,
-            w: self.width as i32,
-            h: self.height as i32,
+            fbo: gl.fbo as i32,
+            w: width as i32,
+            h: height as i32,
             internal_format: gl::RGBA8 as i32,
         };
-
+        let mut block_for_target = i32::from(timed);
         let mut params = [
             mpv_render_param {
                 type_: PARAM_OPENGL_FBO,
-                data: &mut fbo_info as *mut _ as *mut c_void,
+                data: (&mut fbo_info as *mut mpv_opengl_fbo).cast(),
+            },
+            mpv_render_param {
+                type_: PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&mut block_for_target as *mut i32).cast(),
             },
             mpv_render_param {
                 type_: PARAM_INVALID,
@@ -265,8 +261,25 @@ impl GpuRenderContext {
         ];
 
         let result = unsafe { mpv_render_context_render(self.ctx, params.as_mut_ptr()) };
-        self.texture_needs_redraw = false;
-        result >= 0
+        if result >= 0
+            && let Some(gl) = replacement
+        {
+            self.width = width;
+            self.height = height;
+            self.fbo_tex = gl.tex;
+            self.gl = gl;
+        }
+        if started.elapsed() >= Duration::from_millis(25)
+            && self
+                .last_slow_render
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            log::debug!(
+                "mpv render/update took {:?} (timed={timed}, result={result})",
+                started.elapsed()
+            );
+            self.last_slow_render = Some(Instant::now());
+        }
     }
 }
 
