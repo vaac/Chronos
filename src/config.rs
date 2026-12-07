@@ -7,6 +7,14 @@ const CONFIG_FILE: &str = "config.json";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct HotkeyConfig {
+    #[serde(default = "hotkey_toggle_chapter_range")]
+    pub toggle_chapter_range: egui::Key,
+    #[serde(default = "hotkey_next_chapter")]
+    pub next_chapter: egui::Key,
+    #[serde(default = "hotkey_previous_chapter")]
+    pub previous_chapter: egui::Key,
+    #[serde(default = "hotkey_add_chapter")]
+    pub add_chapter: egui::Key,
     #[serde(default = "hotkey_play_pause")]
     pub play_pause: egui::Key,
     #[serde(default = "hotkey_seek_backward")]
@@ -38,6 +46,10 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            add_chapter: hotkey_add_chapter(),
+            previous_chapter: hotkey_previous_chapter(),
+            next_chapter: hotkey_next_chapter(),
+            toggle_chapter_range: hotkey_toggle_chapter_range(),
             play_pause: hotkey_play_pause(),
             seek_backward: hotkey_seek_backward(),
             seek_forward: hotkey_seek_forward(),
@@ -55,6 +67,18 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn hotkey_add_chapter() -> egui::Key {
+    egui::Key::C
+}
+fn hotkey_previous_chapter() -> egui::Key {
+    egui::Key::PageUp
+}
+fn hotkey_next_chapter() -> egui::Key {
+    egui::Key::PageDown
+}
+fn hotkey_toggle_chapter_range() -> egui::Key {
+    egui::Key::R
+}
 fn hotkey_play_pause() -> egui::Key {
     egui::Key::Space
 }
@@ -82,10 +106,18 @@ fn hotkey_seek_marker() -> egui::Key {
 fn hotkey_mute() -> egui::Key {
     egui::Key::M
 }
-fn hotkey_zoom_quarter() -> egui::Key { egui::Key::Num1 }
-fn hotkey_zoom_half() -> egui::Key { egui::Key::Num2 }
-fn hotkey_zoom_original() -> egui::Key { egui::Key::Num3 }
-fn hotkey_zoom_double() -> egui::Key { egui::Key::Num4 }
+fn hotkey_zoom_quarter() -> egui::Key {
+    egui::Key::Num1
+}
+fn hotkey_zoom_half() -> egui::Key {
+    egui::Key::Num2
+}
+fn hotkey_zoom_original() -> egui::Key {
+    egui::Key::Num3
+}
+fn hotkey_zoom_double() -> egui::Key {
+    egui::Key::Num4
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppConfig {
@@ -162,8 +194,46 @@ impl AppConfig {
             return Err(anyhow::anyhow!("config not found"));
         }
         let data = fs::read_to_string(&path).context("Failed to read config.json")?;
-        let config = serde_json::from_str(&data).context("Failed to parse config.json")?;
+        let config = Self::parse(&data).context("Failed to parse config.json")?;
         Ok(config)
+    }
+
+    fn parse(data: &str) -> Result<Self> {
+        let mut json: serde_json::Value = serde_json::from_str(data)?;
+        if let Some(keys) = json.get_mut("hotkeys").and_then(|v| v.as_object_mut()) {
+            // A legacy profile may already use one of the new chapter defaults.
+            let mut used: Vec<egui::Key> = keys
+                .values()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect();
+            for (name, default) in [
+                ("add_chapter", hotkey_add_chapter()),
+                ("previous_chapter", hotkey_previous_chapter()),
+                ("next_chapter", hotkey_next_chapter()),
+                ("toggle_chapter_range", hotkey_toggle_chapter_range()),
+            ] {
+                if keys.contains_key(name) {
+                    continue;
+                }
+                let key = std::iter::once(default)
+                    .chain([
+                        egui::Key::F5,
+                        egui::Key::F6,
+                        egui::Key::F7,
+                        egui::Key::F8,
+                        egui::Key::F9,
+                        egui::Key::F10,
+                        egui::Key::F11,
+                        egui::Key::F12,
+                    ])
+                    .chain(egui::Key::ALL.iter().copied())
+                    .find(|key| !used.contains(key))
+                    .unwrap_or(default);
+                keys.insert(name.to_owned(), serde_json::to_value(key)?);
+                used.push(key);
+            }
+        }
+        Ok(serde_json::from_value(json)?)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -171,5 +241,19 @@ impl AppConfig {
         let data = serde_json::to_string_pretty(self).context("Failed to serialize config")?;
         fs::write(path, data).context("Failed to write config.json")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chapter_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn preserve_custom_keys_when_adding_chapter_defaults() {
+        let config = AppConfig::parse(r#"{"hotkeys":{"mute":"C"}}"#).unwrap();
+        assert_eq!(config.hotkeys.mute, egui::Key::C);
+        assert_ne!(config.hotkeys.add_chapter, config.hotkeys.mute);
+        let reloaded = AppConfig::parse(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(config.hotkeys.add_chapter, reloaded.hotkeys.add_chapter);
     }
 }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chapters;
 mod config;
 mod fonts;
 mod ipc;

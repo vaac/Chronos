@@ -1,4 +1,5 @@
-//! Follow the Matroska timeline without decoding packets or requiring final Cues.
+//! Track the written timeline of growing Matroska and MPEG-TS recordings.
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -7,16 +8,24 @@ use std::time::Duration;
 
 pub(super) struct RecordingDuration {
     _stop: mpsc::Sender<()>,
-    updates: Receiver<f64>,
+    updates: Receiver<(u64, f64)>,
+    path: String,
+    opened_size: Cell<u64>,
+    opened_end: Cell<f64>,
+    scanned_size: u64,
     latest: f64,
 }
 
 impl RecordingDuration {
-    pub(super) fn watch(path: String) -> Self {
+    pub(super) fn watch(path: String, matroska: bool) -> Self {
+        let opened_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let source = path.clone();
         let (stop, stopped) = mpsc::channel();
         let (updates, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let Ok(file) = File::open(path) else { return };
+            let Ok(file) = File::open(&source) else {
+                return;
+            };
             let mut input = BufReader::new(file);
             let mut timeline = Timeline::default();
             let mut last_size = None;
@@ -26,22 +35,37 @@ impl RecordingDuration {
                 };
                 // Bound each batch so replacing a large recording cancels promptly.
                 if last_size != Some(size) {
-                    match timeline.scan(&mut input, size) {
-                        Ok(true) => {
-                            if stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                                continue;
+                    if !matroska {
+                        // The MPEG-TS demuxer estimates duration from the written tail.
+                        if let Ok(context) = ffmpeg_next::format::input(&source) {
+                            let duration = context.duration();
+                            if duration > 0 {
+                                let seconds =
+                                    duration as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE);
+                                if updates.send((size, seconds)).is_err() {
+                                    break;
+                                }
+                                last_size = Some(size);
                             }
-                            break;
                         }
-                        Ok(false) => {
-                            last_size = Some(size);
-                            if updates.send(timeline.seconds()).is_err() {
+                    } else {
+                        match timeline.scan(&mut input, size) {
+                            Ok(true) => {
+                                if stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                                    continue;
+                                }
                                 break;
                             }
-                        }
-                        Err(error) => {
-                            log::warn!("Cannot read Matroska timeline: {error}");
-                            break;
+                            Ok(false) => {
+                                last_size = Some(size);
+                                if updates.send((size, timeline.seconds())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!("Cannot read Matroska timeline: {error}");
+                                break;
+                            }
                         }
                     }
                 }
@@ -53,12 +77,42 @@ impl RecordingDuration {
         Self {
             _stop: stop,
             updates: receiver,
+            path,
+            opened_size: Cell::new(opened_size),
+            opened_end: Cell::new(0.0),
+            scanned_size: 0,
             latest: 0.0,
         }
     }
 
+    // Some demuxers keep the file length from when it was opened. Refresh
+    // their view only for seeks into newly appended data.
+    pub(super) fn reopen_for_seek(&self, mpv: &libmpv2::Mpv, target: f64) -> bool {
+        if self.scanned_size <= self.opened_size.get() {
+            return false;
+        }
+        let duration = mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        if target <= self.opened_end.get().max(duration) {
+            return false;
+        }
+        let start = format!("start={target}");
+        if mpv
+            .command("loadfile", &[&self.path, "replace", "0", &start])
+            .is_err()
+        {
+            return false;
+        }
+        self.opened_size.set(self.scanned_size);
+        self.opened_end.set(self.latest);
+        true
+    }
+
     pub(super) fn latest(&mut self) -> f64 {
-        for seconds in self.updates.try_iter() {
+        for (size, seconds) in self.updates.try_iter() {
+            self.scanned_size = size;
+            if size <= self.opened_size.get() {
+                self.opened_end.set(self.opened_end.get().max(seconds));
+            }
             self.latest = self.latest.max(seconds);
         }
         self.latest
@@ -202,5 +256,113 @@ mod tests {
         let mut input = BufReader::new(Cursor::new(&bytes[..]));
         assert!(!timeline.scan(&mut input, bytes.len() as u64).unwrap());
         assert!((timeline.seconds() - 39.99).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod growing_media_tests {
+    use super::*;
+    use crate::chapters::{Chapter, Chapters, SeekRange};
+    use anyhow::{Result, ensure};
+    use std::{fs, io::Write, process::Command, time::Instant};
+
+    fn wait_for(mut ready: impl FnMut() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for playback or timeline"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264 on PATH"]
+    fn seek_across_appends_in_three_hour_recordings() -> Result<()> {
+        ffmpeg_next::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("chronos-media-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        for ext in ["mkv", "ts"] {
+            let full = dir.join(format!("full.{ext}"));
+            let mut ffmpeg = Command::new("ffmpeg");
+            ffmpeg.args([
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=2",
+                "-t",
+                "10860",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "4",
+            ]);
+            if ext == "mkv" {
+                ffmpeg.args(["-live", "1"]);
+            }
+            ensure!(
+                ffmpeg.arg(&full).status()?.success(),
+                "Cannot create {ext} fixture"
+            );
+            let bytes = fs::read(full)?;
+            let media = dir.join(format!("Recording.{ext}"));
+            let cut = bytes.len() * 9 / 10;
+            let mut writer = File::create(&media)?;
+            writer.write_all(&bytes[..cut])?;
+            writer.flush()?;
+            let path = media.to_str().unwrap();
+            let mut timeline = RecordingDuration::watch(path.to_owned(), ext == "mkv");
+            let mpv = libmpv2::Mpv::with_initializer(|m| {
+                m.set_property("vo", "null")?;
+                m.set_property("ao", "null")?;
+                m.set_property("pause", "yes")?;
+                m.set_property("keep-open", "yes")
+            })?;
+            mpv.command("loadfile", &[path])?;
+            wait_for(|| mpv.get_property::<f64>("time-pos").is_ok() && timeline.latest() > 9001.0)?;
+            mpv.command("seek", &["9000", "absolute+exact"])?;
+            wait_for(|| {
+                mpv.get_property::<f64>("time-pos")
+                    .is_ok_and(|t| (t - 9000.0).abs() < 0.51)
+            })?;
+            let mut chapters = Chapters::open(&media)?;
+            chapters.save(vec![Chapter {
+                time_ms: 9000000,
+                name: "Start".into(),
+            }])?;
+            let start = Chapters::open(&media)?.entries[0].seconds();
+            let old = SeekRange {
+                start,
+                end: timeline.latest(),
+            };
+            writer.write_all(&bytes[cut..])?;
+            writer.flush()?;
+            wait_for(|| timeline.latest() >= 10859.0)?;
+            let grown = SeekRange {
+                start,
+                end: timeline.latest(),
+            };
+            assert!(grown.fraction(9300.0) < old.fraction(9300.0));
+            let end = grown.end - 0.1;
+            if !timeline.reopen_for_seek(&mpv, end) {
+                mpv.command("seek", &[&end.to_string(), "absolute+exact"])?;
+            }
+            wait_for(|| {
+                mpv.get_property::<f64>("time-pos")
+                    .is_ok_and(|t| (t - end).abs() < 0.6)
+            })?;
+            assert!(mpv.get_property::<bool>("pause")?);
+            assert_eq!(chapters.entries, Chapters::open(&media)?.entries);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

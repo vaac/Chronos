@@ -69,6 +69,8 @@ pub struct MpvManager {
     pub marker_time: f64,
     pub duration: f64,
     pub current_time: f64,
+    pub range_start: Option<f64>,
+    back_step_from: std::cell::Cell<Option<f64>>,
     recording: Option<RecordingDuration>,
 
     pub is_loaded: bool,
@@ -117,6 +119,8 @@ impl MpvManager {
             marker_time: 0.0,
             duration: 0.0,
             current_time: 0.0,
+            range_start: None,
+            back_step_from: std::cell::Cell::new(None),
             recording: None,
             is_loaded: false,
             is_playing: false,
@@ -146,44 +150,78 @@ impl MpvManager {
             self.mpv.set_property("pause", false).ok();
         }
 
+        self.back_step_from.set(None);
+        self.range_start = None;
         self.recording = None;
         self.duration = 0.0;
-        let local_mkv = std::path::Path::new(path)
+        let extension = std::path::Path::new(path)
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
-            && !path.contains("://");
+            .unwrap_or("");
+        let matroska = extension.eq_ignore_ascii_case("mkv");
+        let watch = !path.contains("://")
+            && (matroska
+                || extension.eq_ignore_ascii_case("ts")
+                || extension.eq_ignore_ascii_case("m2ts"));
         let loaded = self
             .mpv
             .command("loadfile", &[path, "replace", "0", "start=0"]);
-        if loaded.is_ok() && local_mkv {
-            self.recording = Some(RecordingDuration::watch(path.to_owned()));
+        if loaded.is_ok() && watch {
+            self.recording = Some(RecordingDuration::watch(path.to_owned(), matroska));
         }
     }
 
     pub fn close_file(&mut self) {
+        self.back_step_from.set(None);
+        self.range_start = None;
         self.recording = None;
         self.duration = 0.0;
         self.mpv.command("stop", &[]).ok();
     }
 
     pub fn seek(&self, secs: f64) {
+        if self.range_start.is_some() || (secs > 0.0 && self.recording.is_some()) {
+            let position = self
+                .mpv
+                .get_property::<f64>("time-pos")
+                .unwrap_or(self.current_time);
+            self.seek_absolute(position + secs);
+            return;
+        }
         let s = secs.to_string();
         self.mpv.command("seek", &[&s, "relative+exact"]).ok();
     }
 
-    pub fn seek_absolute(&mut self, secs: f64) {
-        let s = secs.to_string();
+    pub fn seek_absolute(&self, secs: f64) {
+        self.back_step_from.set(None);
+        let target = secs.max(self.range_start.unwrap_or(0.0));
+        if self.reopen_for_seek(target) {
+            return;
+        }
+        let s = target.to_string();
         self.mpv.command("seek", &[&s, "absolute+exact"]).ok();
     }
 
+    fn reopen_for_seek(&self, target: f64) -> bool {
+        self.recording
+            .as_ref()
+            .is_some_and(|recording| recording.reopen_for_seek(&self.mpv, target))
+    }
+
     pub fn seek_keyframes(&self, secs: f64) {
+        if self.range_start.is_some() {
+            self.seek_absolute(secs);
+            return;
+        }
+        if self.reopen_for_seek(secs) {
+            return;
+        }
         let s = secs.to_string();
         self.mpv.command("seek", &[&s, "absolute+keyframes+exact"]).ok();
     }
 
     pub fn seek_start(&mut self) {
-        self.mpv.command("seek", &["0", "absolute+exact"]).ok();
+        self.seek_absolute(0.0);
     }
 
     pub fn seek_end(&mut self) {
@@ -198,7 +236,7 @@ impl MpvManager {
             .get_property::<bool>("eof-reached")
             .unwrap_or(false);
         if at_eof {
-            self.mpv.command("seek", &["0", "absolute"]).ok();
+            self.seek_absolute(0.0);
             self.mpv.set_property("pause", false).ok();
         } else {
             let paused = self.mpv.get_property::<bool>("pause").unwrap_or(false);
@@ -236,6 +274,17 @@ impl MpvManager {
     }
 
     pub fn frame_back_step(&self) {
+        if let Some(start) = self.range_start {
+            let position = self
+                .mpv
+                .get_property::<f64>("time-pos")
+                .unwrap_or(self.current_time);
+            if position <= start {
+                self.seek_absolute(start);
+                return;
+            }
+            self.back_step_from.set(Some(position));
+        }
         let was_playing = !self.mpv.get_property::<bool>("pause").unwrap_or(true);
         self.mpv.command("frame-back-step", &[]).ok();
         if was_playing {
@@ -252,7 +301,16 @@ impl MpvManager {
     /// sync current state
     fn sync_state(&mut self) {
         self.is_loaded = !self.mpv.get_property::<bool>("idle-active").unwrap_or(true);
-        self.current_time = self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        let position = self.mpv.get_property::<f64>("time-pos").ok();
+        self.current_time = position.unwrap_or(0.0);
+        if let (Some(from), Some(t)) = (self.back_step_from.get(), position) {
+            if t != from {
+                self.back_step_from.set(None);
+                if self.range_start.is_some_and(|start| t < start) {
+                    self.seek_start();
+                }
+            }
+        }
         self.duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);
         if self.is_loaded {
             if let Some(recording) = &mut self.recording {

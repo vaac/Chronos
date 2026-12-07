@@ -1,11 +1,13 @@
 //! カスタムシークバーウィジェット
 
+use crate::chapters::{Chapter, SeekRange};
 use crate::video::mpv_manager::MpvManager;
 use crate::video::thumbnail::ThumbnailManager;
 use eframe::egui::{self, Color32, Pos2, Response, Sense, Stroke, Ui, Widget};
 
 pub struct SeekbarWidget<'a> {
     mpv: &'a MpvManager,
+    chapters: &'a [Chapter],
     seek_request: &'a mut Option<f64>,
     marker_request: &'a mut Option<f64>,
     thumbnail_manager: &'a mut Option<ThumbnailManager>,
@@ -16,6 +18,7 @@ pub struct SeekbarWidget<'a> {
 impl<'a> SeekbarWidget<'a> {
     pub fn new(
         player: &'a MpvManager,
+        chapters: &'a [Chapter],
         seek_request: &'a mut Option<f64>,
         marker_request: &'a mut Option<f64>,
         thumbnail_manager: &'a mut Option<ThumbnailManager>,
@@ -24,6 +27,7 @@ impl<'a> SeekbarWidget<'a> {
     ) -> Self {
         Self {
             mpv: player,
+            chapters,
             seek_request,
             marker_request,
             thumbnail_manager,
@@ -48,17 +52,16 @@ impl<'a> Widget for SeekbarWidget<'a> {
             Sense::click_and_drag(),
         );
 
-        let duration = if self.mpv.duration > 0.0 {
-            self.mpv.duration
-        } else {
-            1.0
+        let range = SeekRange {
+            start: self.mpv.range_start.unwrap_or(0.0),
+            end: self.mpv.duration,
         };
 
         // シークロジック
         if response.dragged_by(egui::PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let t = (ratio as f64) * duration;
+                let t = range.at(ratio as f64);
                 *self.drag_pos = Some(t);
 
                 let now = ui.input(|i| i.time);
@@ -78,7 +81,7 @@ impl<'a> Widget for SeekbarWidget<'a> {
         if response.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                *self.seek_request = Some((ratio as f64) * duration);
+                *self.seek_request = Some(range.at(ratio as f64));
             }
         }
 
@@ -88,7 +91,7 @@ impl<'a> Widget for SeekbarWidget<'a> {
                 .or_else(|| response.hover_pos())
             {
                 let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                *self.marker_request = Some((ratio as f64) * duration);
+                *self.marker_request = Some(range.at(ratio as f64));
             }
         }
 
@@ -105,27 +108,42 @@ impl<'a> Widget for SeekbarWidget<'a> {
             );
 
             let display_time = self.drag_pos.unwrap_or(self.mpv.current_time);
-            let current_x = rect.left() + (display_time / duration) as f32 * rect.width();
+            let current_x = rect.left() + range.fraction(display_time) as f32 * rect.width();
             painter.line_segment(
                 [Pos2::new(rect.left(), bar_y), Pos2::new(current_x, bar_y)],
                 Stroke::new(5.0_f32, Color32::LIGHT_BLUE),
             );
 
-            let marker_x = rect.left() + (self.mpv.marker_time / duration) as f32 * rect.width();
-            painter.line_segment(
-                [
-                    Pos2::new(marker_x, rect.top()),
-                    Pos2::new(marker_x, rect.bottom()),
-                ],
-                Stroke::new(2.0_f32, Color32::RED),
-            );
-
+            for chapter in self.chapters.iter().filter(|c| range.contains(c.seconds())) {
+                let x = rect.left() + range.fraction(chapter.seconds()) as f32 * rect.width();
+                let top = rect.top();
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(x - 4.0, top),
+                        Pos2::new(x + 4.0, top),
+                        Pos2::new(x, top + 7.0),
+                    ],
+                    Color32::GOLD,
+                    Stroke::NONE,
+                ));
+            }
+            if range.contains(self.mpv.marker_time) {
+                let marker_x =
+                    rect.left() + range.fraction(self.mpv.marker_time) as f32 * rect.width();
+                painter.line_segment(
+                    [
+                        Pos2::new(marker_x, rect.top()),
+                        Pos2::new(marker_x, rect.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, Color32::RED),
+                );
+            }
             painter.circle_filled(Pos2::new(current_x, bar_y), 6.0, Color32::WHITE);
 
             if response.hovered() {
                 if let Some(pos) = response.hover_pos() {
                     let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                    let hover_time = (ratio as f64) * duration;
+                    let hover_time = range.at(ratio as f64);
 
                     egui::Tooltip::for_enabled(&response)
                         .at_pointer()
