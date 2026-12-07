@@ -11,10 +11,8 @@ use libmpv2_sys::{
     mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as UPDATE_FRAME,
 };
 use std::ffi::{CStr, c_void};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -102,10 +100,16 @@ impl Drop for GlObjects {
 // Callbacks passed to mpv
 // ---------------------------------------------------------------------------
 
-/// Notifies the renderer that a new frame is ready.
+struct RenderWakeup {
+    pending: AtomicBool,
+    repaint: SyncSender<()>,
+}
+
 unsafe extern "C" fn update_callback(cb_ctx: *mut c_void) {
-    let flag = unsafe { &*(cb_ctx as *const AtomicBool) };
-    flag.store(true, Ordering::Release);
+    let wakeup = unsafe { &*(cb_ctx as *const RenderWakeup) };
+    wakeup.pending.store(true, Ordering::Release);
+    // egui can be locked by UI code making a synchronous mpv call.
+    let _ = wakeup.repaint.try_send(());
 }
 
 /// Resolves an OpenGL symbol name using the caller-supplied loader.
@@ -133,13 +137,14 @@ pub struct GpuRenderContext {
     gl: GlObjects,
     /// Exposes the backing texture so callers can composite the video frame.
     pub fbo_tex: GLuint,
-    frame_ready: Arc<AtomicBool>,
+    wakeup: Box<RenderWakeup>,
+    texture_needs_redraw: bool,
 }
 
 impl GpuRenderContext {
     pub fn new(
         mpv: &Mpv,
-        frame_ready: Arc<AtomicBool>,
+        egui_ctx: egui::Context,
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
         width: u32,
         height: u32,
@@ -183,11 +188,21 @@ impl GpuRenderContext {
             return Err(MpvError::RenderContextCreate(rc));
         }
 
+        let (repaint, redraws) = sync_channel(1);
+        std::thread::spawn(move || {
+            while redraws.recv().is_ok() {
+                egui_ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+        let wakeup = Box::new(RenderWakeup {
+            pending: AtomicBool::new(true),
+            repaint,
+        });
         unsafe {
             mpv_render_context_set_update_callback(
                 ctx,
                 Some(update_callback),
-                Arc::as_ptr(&frame_ready) as *mut c_void,
+                (&*wakeup as *const RenderWakeup).cast_mut().cast(),
             );
         }
 
@@ -200,7 +215,8 @@ impl GpuRenderContext {
             height,
             fbo_tex,
             gl,
-            frame_ready,
+            wakeup,
+            texture_needs_redraw: false,
         })
     }
 
@@ -215,17 +231,18 @@ impl GpuRenderContext {
         let gl = unsafe { GlObjects::new(width, height) };
         self.fbo_tex = gl.tex;
         self.gl = gl; // drops the old FBO/texture via Drop
+        self.texture_needs_redraw = true;
     }
 
     /// Render the next mpv frame into the internal FBO.
     ///
     /// Returns `true` if a frame was rendered, `false` if mpv had nothing new.
     pub fn render_frame(&mut self) -> bool {
-        let flags = unsafe { mpv_render_context_update(self.ctx) };
-        let update = flags & UPDATE_FRAME as u64 != 0;
-        let ready = self.frame_ready.load(Ordering::Acquire);
-
-        if !update && !ready {
+        // Consume the notification before updating so a callback arriving
+        // during rendering still schedules the next frame.
+        let frame_pending = self.wakeup.pending.swap(false, Ordering::AcqRel)
+            && unsafe { mpv_render_context_update(self.ctx) } & UPDATE_FRAME as u64 != 0;
+        if !frame_pending && !self.texture_needs_redraw {
             return false;
         }
 
@@ -247,16 +264,9 @@ impl GpuRenderContext {
             },
         ];
 
-        unsafe {
-            mpv_render_context_render(self.ctx, params.as_mut_ptr());
-        }
-
-        self.frame_ready.store(false, Ordering::Release);
-        true
-    }
-
-    pub fn frame_ready(&self) -> &Arc<AtomicBool> {
-        &self.frame_ready
+        let result = unsafe { mpv_render_context_render(self.ctx, params.as_mut_ptr()) };
+        self.texture_needs_redraw = false;
+        result >= 0
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::config::HotkeyConfig;
+use crate::config::{AppConfig, CursorMode, HotkeyConfig};
 use egui_phosphor::regular;
 
 const ACTIONS: &[(&str, &str)] = &[
@@ -99,14 +99,14 @@ fn find_conflict<'a>(hotkeys: &HotkeyConfig, action: &str, key: egui::Key) -> Op
 // ── UI ───────────────────────────────────────────────────────────────────────
 
 impl ConfigWindow {
-    pub fn show(&mut self, ctx: &mut egui::Ui, hotkeys: &mut HotkeyConfig) {
+    pub fn show(&mut self, ctx: &mut egui::Ui, config: &mut AppConfig) {
         if !self.open {
             return;
         }
 
-        self.handle_capture(ctx, hotkeys);
-        self.show_conflict_popup(ctx, hotkeys);
-        self.show_settings_window(ctx, hotkeys);
+        self.handle_capture(ctx, &mut config.hotkeys);
+        self.show_conflict_popup(ctx, &mut config.hotkeys);
+        self.show_settings_window(ctx, config);
     }
 
     fn handle_capture(&mut self, ctx: &mut egui::Ui, hotkeys: &mut HotkeyConfig) {
@@ -185,12 +185,23 @@ impl ConfigWindow {
         }
     }
 
-    fn show_settings_window(&mut self, ctx: &mut egui::Ui, hotkeys: &mut HotkeyConfig) {
+    fn show_settings_window(&mut self, ctx: &mut egui::Ui, config: &mut AppConfig) {
         egui::Window::new("Settings")
             .open(&mut self.open)
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Cursor Mode");
+                    egui::ComboBox::from_id_salt("cursor_mode")
+                        .selected_text(config.cursor_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in [CursorMode::System, CursorMode::Software] {
+                                ui.selectable_value(&mut config.cursor_mode, mode, mode.label());
+                            }
+                        });
+                });
+                ui.separator();
                 ui.add_visible(
                     self.capturing.is_some(),
                     egui::Label::new("Press any key... (Esc to cancel)"),
@@ -202,14 +213,14 @@ impl ConfigWindow {
                     .spacing([16.0, 8.0])
                     .show(ui, |ui| {
                         for (action, label) in ACTIONS {
-                            let current = get_key(hotkeys, action);
+                            let current = get_key(&config.hotkeys, action);
                             Self::row(ui, &mut self.capturing, label, action, current);
                         }
                     });
 
                 ui.separator();
-                if ui.button("Reset to Default").clicked() {
-                    *hotkeys = HotkeyConfig::default();
+                if ui.button("Reset Hotkeys to Default").clicked() {
+                    config.hotkeys = HotkeyConfig::default();
                     self.capturing = None;
                 }
             });

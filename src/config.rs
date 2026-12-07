@@ -119,6 +119,23 @@ fn hotkey_zoom_double() -> egui::Key {
     egui::Key::Num4
 }
 
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorMode {
+    #[default]
+    System,
+    Software,
+}
+
+impl CursorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System Cursor",
+            Self::Software => "Software Cursor",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppConfig {
     #[serde(default = "window_x")]
@@ -134,6 +151,8 @@ pub struct AppConfig {
     #[serde(default = "volume")]
     pub volume: u32,
     #[serde(default)]
+    pub cursor_mode: CursorMode,
+    #[serde(default)]
     pub hotkeys: HotkeyConfig,
 }
 
@@ -146,6 +165,7 @@ impl Default for AppConfig {
             window_height: window_height(),
             is_maximized: false,
             volume: volume(),
+            cursor_mode: CursorMode::default(),
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -250,4 +270,19 @@ mod chapter_shortcut_tests {
         let reloaded = AppConfig::parse(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(config.hotkeys.add_chapter, reloaded.hotkeys.add_chapter);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_mode_defaults_and_round_trips() {
+    let mut config = AppConfig::parse(r#"{"volume":25}"#).unwrap();
+    assert_eq!(config.cursor_mode, CursorMode::System);
+    assert_eq!(config.volume, 25);
+
+    config.cursor_mode = CursorMode::Software;
+    let saved = serde_json::to_string(&config).unwrap();
+    assert_eq!(
+        AppConfig::parse(&saved).unwrap().cursor_mode,
+        CursorMode::Software
+    );
 }
