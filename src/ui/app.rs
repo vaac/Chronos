@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CursorMode};
 use crate::ui::config_window::{key_label, ConfigWindow};
 use crate::ui::log_window::LogWindow;
 use crate::ui::seekbar::SeekbarWidget;
@@ -94,7 +94,7 @@ impl App {
 
         let mut app = Self {
             chapters: ChapterControls::default(),
-            mpv: MpvManager::new(&**get_proc, &config).expect(""),
+            mpv: MpvManager::new(&**get_proc, &config, cc.egui_ctx.clone()).expect(""),
             gl: Arc::clone(gl),
             gl_renderer,
             ipc_rx,
@@ -831,7 +831,7 @@ impl App {
     }
 
     fn ui_open_settings_window(&mut self, ui: &mut Ui) {
-        self.config_window.show(ui, &mut self.config.hotkeys);
+        self.config_window.show(ui, &mut self.config);
     }
 
     fn ui_show_toast(&mut self, ui: &mut Ui) {
@@ -844,40 +844,37 @@ impl App {
         }
     }
 
-    fn draw_software_cursor(&mut self, ui: &Ui) {
-        if let Some(mouse_pos) = ui.pointer_latest_pos() {
-            ui.set_cursor_icon(egui::CursorIcon::None);
-
-            let base_size = 32.0;
-
-            let scale_factor = ui.pixels_per_point();
-            let target_pixels = (base_size * scale_factor).round() as u32;
-
-            let selected_size = match target_pixels {
-                0..=39 => 32,
-                40..=55 => 48,
-                56..=79 => 64,
-                80..111 => 96,
-                _ => 128,
-            };
-
-            if let Some(texture) = self.cursors.get(&selected_size) {
-                let painter = ui.layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    egui::Id::unique("software_cursor_layer"),
-                ));
-
-                let logical_rect =
-                    egui::Rect::from_min_size(mouse_pos, egui::vec2(base_size, base_size));
-
-                painter.image(
-                    texture.id(),
-                    logical_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            }
+    fn draw_software_cursor(&self, ui: &Ui) {
+        if self.config.cursor_mode != CursorMode::Software {
+            return;
         }
+        let Some(mouse_pos) = ui
+            .pointer_latest_pos()
+            .filter(|pos| ui.ctx().content_rect().contains(*pos))
+        else {
+            return;
+        };
+        let base_size = 32.0;
+        let target_pixels = (base_size * ui.pixels_per_point()).round() as u32;
+        let Some((_, texture)) = self
+            .cursors
+            .iter()
+            .min_by_key(|(size, _)| size.abs_diff(target_pixels))
+        else {
+            return;
+        };
+
+        ui.set_cursor_icon(egui::CursorIcon::None);
+        let painter = ui.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.make_persistent_id("software_cursor_layer"),
+        ));
+        painter.image(
+            texture.id(),
+            egui::Rect::from_min_size(mouse_pos, egui::Vec2::splat(base_size)),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
     }
 }
 
@@ -910,7 +907,9 @@ impl eframe::App for App {
 
         self.draw_software_cursor(ui);
 
-        ui.request_repaint();
+        // Poll low-frequency updates such as forwarded files and recording duration.
+        // Pointer input and mpv frame notifications wake the UI independently.
+        ui.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     fn on_exit(&mut self, gl: Option<&Context>) {

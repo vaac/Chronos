@@ -4,8 +4,6 @@ use crate::video::render_context::GpuRenderContext;
 use crate::video::render_context::MpvError;
 use libmpv2::Mpv;
 use std::ffi::{CStr, c_void};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 const INIT_W: u32 = 1920;
@@ -83,26 +81,21 @@ impl MpvManager {
     pub fn new(
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
         config: &AppConfig,
+        egui_ctx: egui::Context,
     ) -> Result<Self, ManagerError> {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("vo", "libmpv")?;
             init.set_property("hwdec", "no")?;
             init.set_property("volume-max", "100")?;
             init.set_property("keep-open", "yes")?;
+            // Keep mpv's presentation wait short enough for pointer-driven paints.
+            init.set_property("video-timing-offset", 0.005_f64)?;
             Ok(())
         })
         .expect("mpv initialize failed");
 
-        let frame_ready = Arc::new(AtomicBool::new(false));
-
-        let render_ctx = GpuRenderContext::new(
-            &mpv,
-            Arc::clone(&frame_ready),
-            get_proc_address,
-            INIT_W,
-            INIT_H,
-        )
-        .expect("gpu render context created failed");
+        let render_ctx = GpuRenderContext::new(&mpv, egui_ctx, get_proc_address, INIT_W, INIT_H)
+            .expect("gpu render context created failed");
 
         mpv.set_property("volume", Self::ui_to_mpv_vol(config.volume))
             .ok();
@@ -339,11 +332,6 @@ impl MpvManager {
     /// The OpenGL texture ID that holds the latest rendered video frame.
     pub fn video_texture_id(&self) -> u32 {
         self.render_ctx.fbo_tex
-    }
-
-    /// Returns a reference to the shared frame-ready flag.
-    pub fn frame_ready(&self) -> &Arc<AtomicBool> {
-        &self.render_ctx.frame_ready()
     }
 
     // ── Private ──────────────────────────────────────────────────────────
