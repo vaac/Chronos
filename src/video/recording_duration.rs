@@ -159,6 +159,36 @@ impl Timeline {
             / 1e9
     }
 
+    fn complete_cluster_at(
+        r: &mut BufReader<impl Read + Seek>,
+        offset: u64,
+        size: u64,
+    ) -> io::Result<bool> {
+        let position = r.stream_position()?;
+        r.seek(SeekFrom::Start(offset))?;
+        let complete: io::Result<bool> = (|| {
+            if vint(r, true)?.0 != 0x1f43b675 {
+                return Ok(false);
+            }
+            let (length, width) = vint(r, false)?;
+            Ok(length > 0
+                && length != (1u64 << (7 * width)) - 1
+                && length <= size.saturating_sub(r.stream_position()?))
+        })();
+        r.seek(SeekFrom::Start(position))?;
+        match complete {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
     // Descend only into these Matroska master elements. Skip packet payloads
     // by their declared lengths so payload bytes cannot resemble a Cluster ID.
     fn scan(&mut self, r: &mut BufReader<impl Read + Seek>, size: u64) -> io::Result<bool> {
@@ -176,11 +206,15 @@ impl Timeline {
             let unknown = len == (1u64 << (7 * width)) - 1;
 
             if id == 0x1f43b675 {
-                self.skip_to = if unknown {
-                    None
-                } else {
-                    start.checked_add(len).filter(|&end| end <= size)
-                };
+                self.skip_to = None;
+                if !unknown
+                    && let Some(end) = start.checked_add(len).filter(|&end| end < size)
+                    && Self::complete_cluster_at(r, end, size)?
+                {
+                    // Skip interior clusters while reading the tail's block
+                    // timestamps for chapter-based seeks to the written end.
+                    self.skip_to = Some(end);
+                }
                 self.offset = start;
                 continue;
             }
@@ -234,6 +268,31 @@ impl Timeline {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn preserves_the_last_written_timestamp_in_sized_clusters() {
+        let mut bytes = vec![
+            0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x82, 0x03, 0xe8, // first cluster, 1000
+            0xa3, 0x84, 0x81, 0x01, 0xf4, 0x80, // block at 1500
+            0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x82, 0x07, 0xd0, // second cluster, 2000
+        ];
+        let mut timeline = Timeline::default();
+        let mut input = BufReader::new(Cursor::new(&bytes[..]));
+        assert!(!timeline.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(timeline.seconds(), 0.5);
+
+        bytes.extend_from_slice(&[
+            0xa3, 0x84, 0x81, 0x01, 0xf4, 0x80, // block at 2500
+            0x1c, 0x53, 0xbb, 0x6b, 0x80, // Cues
+        ]);
+        let mut input = BufReader::new(Cursor::new(&bytes[..]));
+        assert!(!timeline.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(timeline.seconds(), 1.5);
+
+        let mut reopened = Timeline::default();
+        assert!(!reopened.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(reopened.seconds(), 1.5);
+    }
 
     #[test]
     fn resumes_inside_an_unfinished_block() {

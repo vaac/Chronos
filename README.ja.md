@@ -13,7 +13,7 @@ Chronos Chapters は、OBS などで録画中のファイルを含む、長時�
 | Install for this Windows user | Chronos Chapters を別アプリとして登録し、`%APPDATA%\ChronosChapters` に保存します。 |
 | Portable | 実行ファイルと同じ場所にある `data` フォルダーに保存します。書き込み可能なインストール先を選んでください。 |
 
-どちらも通常版の Chronos と共存できます。以下は現在の `chapter-based-seek` ブランチの説明です。以前のインストーラーでは一部の設定が使えない場合があります。
+どちらも通常版の Chronos と共存できます。`fix/chapter-based-seek` ブランチは公式 Chronos v0.1.9 をベースにしています。
 
 ## チャプターを管理する
 

@@ -13,7 +13,7 @@ Download `Chronos-Chapters-Setup-x64.exe` from a Chapter Edition pre-release on 
 | Install for this Windows user | Registers Chronos Chapters as a separate app and stores settings and logs in `%APPDATA%\ChronosChapters`. |
 | Portable | Keeps settings and logs in the `data` folder beside the executable. Choose a writable installation folder. |
 
-Both modes can coexist with standard Chronos. The sections below describe the current `chapter-based-seek` branch. Older installers may lack later settings.
+Both modes can coexist with standard Chronos. The `fix/chapter-based-seek` branch is based on upstream Chronos v0.1.9.
 
 ## Manage chapters
 

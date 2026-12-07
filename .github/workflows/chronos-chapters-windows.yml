@@ -2,7 +2,7 @@ name: Chronos Chapters Windows
 
 on:
   push:
-    branches: [chapter-based-seek]
+    branches: [fix/chapter-based-seek]
   workflow_dispatch:
     inputs:
       publish_prerelease:
@@ -54,7 +54,7 @@ jobs:
   prerelease:
     if: >-
       github.repository == 'vaac/Chronos' &&
-      github.ref == 'refs/heads/chapter-based-seek' &&
+      github.ref == 'refs/heads/fix/chapter-based-seek' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) ||
        (github.event_name == 'push' && contains(github.event.head_commit.message, 'Chapter-Prerelease:')))
     needs: setup
@@ -93,9 +93,9 @@ jobs:
           $asset = 'release-assets/Chronos-Chapters-Setup-x64.exe'
           if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing installer: $asset" }
 
-          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/chapter-based-seek" --jq '.object.sha'
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/fix/chapter-based-seek" --jq '.object.sha'
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
-              throw 'Only the current head of chapter-based-seek can be published.'
+              throw 'Only the current head of fix/chapter-based-seek can be published.'
           }
 
           $existing = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq (' .[] | select(.tag_name == "{0}") | .tag_name' -f $tag)

@@ -10,7 +10,7 @@
   #define OutputPath "..\target\windows-package"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.8"
+  #define AppVersion "0.1.9"
 #endif
 
 [Setup]
@@ -18,7 +18,7 @@ AppId=vaac.ChronosChapters
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=vaac
-AppPublisherURL=https://github.com/vaac/Chronos/tree/chapter-based-seek
+AppPublisherURL=https://github.com/vaac/Chronos/tree/fix/chapter-based-seek
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

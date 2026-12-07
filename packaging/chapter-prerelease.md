@@ -1,6 +1,6 @@
 # Chronos Chapter Edition — Experimental Pre-release
 
-This experimental build introduces chapter management and chapter-based seeking, designed primarily for reviewing long recordings while they are still in progress.
+This experimental build is based on Chronos v0.1.9. It adds chapter management and chapter-based seeking for reviewing long recordings while they are still in progress.
 
 ## New Features
 
@@ -11,6 +11,7 @@ This experimental build introduces chapter management and chapter-based seeking,
 - **Chapter Navigation** — Navigate between chapters using dedicated controls.
 - **Chapter-Based Seek Range** — Use a selected chapter as the starting point of the seek bar, making navigation through long recordings easier. This feature can be toggled on or off.
 - **Customizable Keyboard Shortcuts** — Configure shortcuts for chapter-related operations.
+- **Cursor Modes** — Use the Windows cursor by default or switch to the software cursor for capture. The software cursor can update between video frames.
 
 ## Installation
 
@@ -22,7 +23,7 @@ Download and run `Chronos-Chapters-Setup-x64.exe` on Windows x64. Choose **Insta
 
 ## Important Notes
 
-- This is an experimental pre-release built from the `chapter-based-seek` branch.
+- This is an experimental pre-release built from the `fix/chapter-based-seek` branch.
 - Chapter information is stored externally rather than embedded into media files.
 - Seeking behavior during active recording may vary depending on the container format and recording state.
 - Bugs and compatibility issues may occur.
