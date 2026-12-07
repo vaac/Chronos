@@ -168,13 +168,7 @@ fn volume() -> u32 {
 }
 
 fn config_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .context("Failed to get config directory")?
-        .join(crate::APP_NAME);
-
-    fs::create_dir_all(&dir).context("Failed to create config directory")?;
-
-    Ok(dir.join(CONFIG_FILE))
+    Ok(crate::app_paths::data_directory()?.join(CONFIG_FILE))
 }
 
 impl AppConfig {

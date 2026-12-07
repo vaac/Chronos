@@ -100,11 +100,5 @@ pub fn init_logger() -> Result<()> {
 }
 
 pub fn log_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .context("Failed to find log directory")?
-        .join(crate::APP_NAME);
-
-    fs::create_dir_all(&dir).context("Failed to create log directory")?;
-
-    Ok(dir.join(format!("{}.log", crate::APP_NAME.to_lowercase())))
+    Ok(crate::app_paths::data_directory()?.join("chronos-chapters.log"))
 }

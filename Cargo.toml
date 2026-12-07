@@ -4,6 +4,10 @@ version = "0.1.9"
 authors = ["C"]
 edition = "2024"
 
+[[bin]]
+name = "Chronos-Chapters"
+path = "src/main.rs"
+
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["glow"] }
 egui = { version = "0.37.0", features = ["serde"] }

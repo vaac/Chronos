@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_paths;
 mod chapters;
 mod config;
 mod fonts;
@@ -14,21 +15,24 @@ use config::AppConfig;
 use single_instance::SingleInstance;
 use ui::app::App;
 
-pub const APP_NAME: &str = "Chronos";
+pub const APP_NAME: &str = "Chronos Chapters";
+pub const APP_ID: &str = "ChronosChapters";
 
 fn main() -> Result<()> {
     let initial_file = std::env::args().nth(1);
 
-    let instance = SingleInstance::new(APP_NAME)?;
+    let instance_name = app_paths::instance_name();
+    let socket_name = format!("{instance_name}.sock");
+    let instance = SingleInstance::new(&instance_name)?;
     if !instance.is_single() {
         if let Some(path) = initial_file {
-            ipc::send_path(path);
+            ipc::send_path(&socket_name, path);
         }
         return Ok(());
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    ipc::start_server(tx);
+    ipc::start_server(socket_name, tx);
 
     logger::init_logger()?;
     log::info!("Application initializing...");
