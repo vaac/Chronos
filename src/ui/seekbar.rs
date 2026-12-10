@@ -158,8 +158,6 @@ impl<'a> Widget for SeekbarWidget<'a> {
                                         egui::Image::new(&texture)
                                             .fit_to_exact_size(egui::vec2(213.0, 120.0)),
                                     );
-                                } else {
-                                    ui.allocate_space(egui::vec2(213.0, 120.0));
                                 }
                             }
                         });

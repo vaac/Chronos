@@ -1,13 +1,18 @@
+use super::indexed_mkv::{MIN_BYTES, has_finalized_index, open_probe_file};
 use anyhow::{Context, Result};
 use eframe::egui;
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as Scaler, flag::Flags as ScalerFlags};
 use ffmpeg_next as ffmpeg;
 use std::collections::{HashMap, VecDeque};
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 pub struct ThumbnailManager {
+    _lifetime: Arc<()>,
     request_tx: Sender<f64>,
     response_rx: Receiver<(f64, egui::ColorImage)>,
     cache: HashMap<i64, egui::TextureHandle>,
@@ -19,10 +24,16 @@ impl ThumbnailManager {
     pub fn new(path: String) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<f64>();
         let (res_tx, res_rx) = mpsc::channel();
+        let lifetime = Arc::new(());
+        let worker_lifetime = Arc::downgrade(&lifetime);
 
         thread::spawn(move || {
-            let init_result = (|| -> Result<_> {
-                let ictx = ffmpeg::format::input(&path).context("Failed to read file")?;
+            let open_input = || -> Result<_> {
+                let interrupt = worker_lifetime.clone();
+                let ictx = ffmpeg::format::input_with_interrupt(&path, move || {
+                    interrupt.strong_count() == 0
+                })
+                .context("Failed to read file")?;
                 let duration = ictx.duration() as f64 / ffmpeg::ffi::AV_TIME_BASE as f64;
 
                 let video_stream = ictx
@@ -46,20 +57,31 @@ impl ThumbnailManager {
                 )?;
 
                 Ok((ictx, stream_idx, decoder, scaler, duration))
-            })();
+            };
 
-            if let Ok((mut ictx, stream_idx, mut decoder, mut scaler, duration)) = init_result {
-                let mut receive_frame = ffmpeg::frame::Video::empty();
-                let mut rgb_frame = ffmpeg::frame::Video::empty();
-
-                while let Ok(mut time) = req_rx.recv() {
-                    while let Ok(newer_time) = req_rx.try_recv() {
-                        time = newer_time;
-                    }
-
+            let mut input = None;
+            let mut receive_frame = ffmpeg::frame::Video::empty();
+            let mut rgb_frame = ffmpeg::frame::Video::empty();
+            while let Ok(mut time) = req_rx.recv() {
+                while let Ok(newer_time) = req_rx.try_recv() {
+                    time = newer_time;
+                }
+                if worker_lifetime.strong_count() == 0 {
+                    break;
+                }
+                // Without Cues, libavformat can scan the payload on a thumbnail seek.
+                // Recheck this because the active file can grow or be finalized.
+                if !can_preview(&path) {
+                    input = None;
+                    continue;
+                }
+                if input.is_none() {
+                    input = open_input().ok();
+                }
+                if let Some((ictx, stream_idx, decoder, scaler, duration)) = &mut input {
                     let requested_time = time;
-                    if duration > 0.0 && time > duration - 0.5 {
-                        time = (duration - 0.5).max(0.0);
+                    if *duration > 0.0 && time > *duration - 0.5 {
+                        time = (*duration - 0.5).max(0.0);
                     }
 
                     let seek_pos = (time * ffmpeg::ffi::AV_TIME_BASE as f64) as i64;
@@ -71,7 +93,7 @@ impl ThumbnailManager {
                     let mut frame_found = false;
 
                     for (stream, packet) in ictx.packets() {
-                        if stream.index() == stream_idx {
+                        if stream.index() == *stream_idx {
                             if decoder.send_packet(&packet).is_ok() {
                                 if decoder.receive_frame(&mut receive_frame).is_ok() {
                                     frame_found = true;
@@ -109,6 +131,7 @@ impl ThumbnailManager {
         });
 
         Self {
+            _lifetime: lifetime,
             request_tx: req_tx,
             response_rx: res_rx,
             cache: HashMap::new(),
@@ -145,4 +168,25 @@ impl ThumbnailManager {
         let key = time.round() as i64;
         self.cache.get(&key).cloned()
     }
+}
+
+fn can_preview(path: &str) -> bool {
+    let local_matroska = !path.contains("://")
+        && Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("mkv") || extension.eq_ignore_ascii_case("webm")
+            });
+    if !local_matroska {
+        return true;
+    }
+    let Ok(file) = open_probe_file(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let size = metadata.len();
+    size < MIN_BYTES || has_finalized_index(&mut BufReader::new(file), size)
 }

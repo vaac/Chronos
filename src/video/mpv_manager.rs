@@ -1,3 +1,4 @@
+use super::indexed_mkv::IndexedMkv;
 use super::recording_duration::RecordingDuration;
 use super::render_context::{GpuRenderContext, MpvError};
 use crate::chapters::SeekStart;
@@ -100,6 +101,7 @@ impl MpvManager {
             PlaybackWorker {
                 mpv: &worker_mpv,
                 recording: None,
+                indexed_mkv: IndexedMkv::default(),
                 awaiting_restart: false,
                 opening: false,
                 back_step: None,
@@ -254,6 +256,7 @@ impl MpvManager {
 struct PlaybackWorker<'a> {
     mpv: &'a Mpv,
     recording: Option<RecordingDuration>,
+    indexed_mkv: IndexedMkv,
     awaiting_restart: bool,
     opening: bool,
     back_step: Option<(f64, f64)>,
@@ -325,6 +328,7 @@ impl PlaybackWorker<'_> {
         match command {
             Command::Load(path) => {
                 self.back_step = None;
+                self.indexed_mkv.reset();
                 self.recording = None;
                 if mpv.get_property::<bool>("eof-reached").unwrap_or(false) {
                     mpv.set_property("pause", false).ok();
@@ -341,6 +345,7 @@ impl PlaybackWorker<'_> {
             }
             Command::Close => {
                 mpv.command("stop", &[]).ok();
+                self.indexed_mkv.reset();
                 self.awaiting_restart = false;
                 self.opening = false;
                 self.back_step = None;
@@ -397,7 +402,9 @@ impl PlaybackWorker<'_> {
         let mut target = seconds;
         let flags = match kind {
             SeekKind::Relative
-                if boundary.is_some() || (seconds > 0.0 && self.recording.is_some()) =>
+                if boundary.is_some()
+                    || self.indexed_mkv.active()
+                    || (seconds > 0.0 && self.recording.is_some()) =>
             {
                 let Ok(position) = self.mpv.get_property::<f64>("time-pos") else {
                     return;
@@ -411,10 +418,23 @@ impl PlaybackWorker<'_> {
         };
         if flags != "relative+exact" {
             target = target.max(boundary.unwrap_or(0.0));
-            if self
+            if let Some(path) = self
                 .recording
                 .as_ref()
-                .is_some_and(|r| r.reopen_for_seek(self.mpv, target))
+                .and_then(RecordingDuration::matroska_path)
+                && self.indexed_mkv.load_for_seek(self.mpv, path, target)
+            {
+                if self.indexed_mkv.take_source_changed() {
+                    self.recording = Some(RecordingDuration::watch(path.to_owned(), true));
+                }
+                self.awaiting_restart = true;
+                return;
+            }
+            if !self.indexed_mkv.active()
+                && self
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.reopen_for_seek(self.mpv, target))
             {
                 self.awaiting_restart = true;
                 return;
@@ -500,6 +520,165 @@ mod tests {
     use anyhow::{Result, ensure};
     use std::io::Write;
 
+    #[cfg(windows)]
+    fn logical_reads() -> u64 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcessIoCounters(process: *mut c_void, counters: *mut [u64; 6]) -> i32;
+            fn GetCurrentProcess() -> *mut c_void;
+        }
+        let mut counters = [0; 6];
+        unsafe {
+            GetProcessIoCounters(GetCurrentProcess(), &mut counters);
+        }
+        counters[3]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opt-in HDD test using an existing user-authorized lab fixture"]
+    fn benchmark_growing_mkv_matrix() -> Result<()> {
+        if std::env::var_os("CHRONOS_GROWING_MKV").is_none() {
+            eprintln!("Skipping the opt-in HDD test without CHRONOS_GROWING_MKV");
+            return Ok(());
+        }
+        struct IndexLog;
+        impl log::Log for IndexLog {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.target().ends_with("indexed_mkv")
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    println!("index {}", record.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static LOG: IndexLog = IndexLog;
+        let _ = log::set_logger(&LOG);
+        log::set_max_level(log::LevelFilter::Debug);
+        let path = std::env::var("CHRONOS_GROWING_MKV")?;
+        let targets = std::env::var("CHRONOS_STRESS_TARGETS")?
+            .split(',')
+            .map(str::parse::<f64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure!(!targets.is_empty() && targets.iter().all(|t| t.is_finite() && *t >= 0.0));
+        let close_reopen = std::env::var("CHRONOS_STRESS_REOPEN").as_deref() == Ok("1");
+        let probe_tail = std::env::var("CHRONOS_STRESS_TAIL").as_deref() == Ok("1");
+        let (tx, rx) = mpsc::channel();
+        let snapshot = Arc::new(Mutex::new(Playback::default()));
+        let state = Arc::clone(&snapshot);
+        let mpv = Arc::new(Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            init.set_property("pause", true)?;
+            init.set_property("keep-open", true)
+        })?);
+        let worker_mpv = Arc::clone(&mpv);
+        let worker = std::thread::spawn(move || {
+            PlaybackWorker {
+                mpv: &worker_mpv,
+                recording: None,
+                indexed_mkv: IndexedMkv::default(),
+                awaiting_restart: false,
+                opening: false,
+                back_step: None,
+                revision: 0,
+            }
+            .run(rx, state, egui::Context::default())
+        });
+        let mut revision = 0;
+        let send = |command, revision: &mut u64| {
+            *revision += 1;
+            tx.send((command, *revision, None)).unwrap();
+        };
+        let open = |revision: &mut u64| -> Result<()> {
+            let time = Instant::now();
+            let reads = logical_reads();
+            send(Command::Load(path.clone()), revision);
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == *revision
+                        && s.loaded
+                        && s.seekable
+                        && s.position.is_some()
+                        && !s.seeking
+                },
+                "open",
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation": "open", "elapsed_ms": time.elapsed().as_secs_f64() * 1000.0,
+                    "logical_read_bytes": logical_reads().saturating_sub(reads),
+                    "visible_bytes": std::fs::metadata(&path)?.len(),
+                })
+            );
+            Ok(())
+        };
+        open(&mut revision)?;
+        let requests = targets
+            .into_iter()
+            .map(Some)
+            .chain(probe_tail.then_some(None));
+        for (sample, request) in requests.enumerate() {
+            if sample > 0 && close_reopen {
+                send(Command::Close, &mut revision);
+                wait_for(&snapshot, |s| s.revision == revision && !s.loaded, "close")?;
+                open(&mut revision)?;
+            }
+            let time = Instant::now();
+            let reads = logical_reads();
+            let visible_bytes = std::fs::metadata(&path)?.len();
+            let near_end = request.is_none();
+            let target =
+                request.unwrap_or_else(|| (snapshot.lock().unwrap().duration - 0.1).max(0.0));
+            send(Command::Seek(target, SeekKind::Exact), &mut revision);
+            let outcome = wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == revision
+                        && !s.playing
+                        && !s.seeking
+                        && s.position.is_some_and(|position| {
+                            let error = position - target;
+                            let early = if near_end { 4.0 } else { 0.034 };
+                            (-early..=0.034).contains(&error)
+                        })
+                },
+                "exact seek",
+            );
+            let result = *snapshot.lock().unwrap();
+            let temporary_cues = mpv
+                .get_property::<String>("path")?
+                .starts_with("chronos-mkv://");
+            let logical_read_bytes = logical_reads().saturating_sub(reads);
+            let bounded = !near_end || (temporary_cues && logical_read_bytes <= 96 * 1024 * 1024);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation": if near_end { "seek_tail" } else { "seek" },
+                    "sample": sample, "target": target,
+                    "landed": result.position, "duration": result.duration,
+                    "pass": outcome.is_ok() && bounded,
+                    "elapsed_ms": time.elapsed().as_secs_f64() * 1000.0,
+                    "logical_read_bytes": logical_read_bytes,
+                    "visible_bytes": visible_bytes,
+                    "temporary_cues": temporary_cues,
+                })
+            );
+            outcome?;
+            ensure!(
+                bounded,
+                "near-tail seek fell back to unbounded payload reading"
+            );
+        }
+        drop(tx);
+        worker.join().unwrap();
+        Ok(())
+    }
+
     fn wait_for(
         snapshot: &Mutex<Playback>,
         condition: impl Fn(Playback) -> bool,
@@ -521,6 +700,111 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a sized-Cluster OBS MKV still being written"]
+    fn worker_seeks_in_large_unfinalized_obs_recording() -> Result<()> {
+        if std::env::var_os("CHRONOS_GROWING_MKV").is_none() {
+            eprintln!("Skipping the opt-in HDD test without CHRONOS_GROWING_MKV");
+            return Ok(());
+        }
+        let path = std::env::var("CHRONOS_GROWING_MKV")?;
+        let target: f64 = std::env::var("CHRONOS_GROWING_TARGET")?.parse()?;
+        let (tx, rx) = mpsc::channel();
+        let snapshot = Arc::new(Mutex::new(Playback::default()));
+        let state = Arc::clone(&snapshot);
+        let mpv = Arc::new(Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            init.set_property("pause", true)?;
+            init.set_property("keep-open", true)
+        })?);
+        let worker_mpv = Arc::clone(&mpv);
+        let worker = std::thread::spawn(move || {
+            PlaybackWorker {
+                mpv: &worker_mpv,
+                recording: None,
+                indexed_mkv: IndexedMkv::default(),
+                awaiting_restart: false,
+                opening: false,
+                back_step: None,
+                revision: 0,
+            }
+            .run(rx, state, egui::Context::default());
+        });
+        tx.send((Command::Load(path), 1, None)).unwrap();
+        wait_for(
+            &snapshot,
+            |s| s.loaded && s.seekable && !s.seeking && s.duration >= target,
+            "open",
+        )?;
+        for (revision, seconds, boundary) in [
+            (2, target, None),
+            (3, 0.0, Some(3.0)),
+            (4, target, Some(3.0)),
+        ] {
+            let start = Instant::now();
+            tx.send((Command::Seek(seconds, SeekKind::Exact), revision, boundary))
+                .unwrap();
+            let expected = seconds.max(boundary.unwrap_or(0.0));
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == revision
+                        && !s.playing
+                        && !s.seeking
+                        && s.position
+                            .is_some_and(|position| (position - expected).abs() <= 0.04)
+                },
+                "exact seek",
+            )?;
+            println!("seek to {expected:.3} in {:?}", start.elapsed());
+            ensure!(
+                mpv.get_property::<String>("path")?
+                    .starts_with("chronos-mkv://"),
+                "temporary Cues were not used"
+            );
+        }
+        if let Ok(next) = std::env::var("CHRONOS_GROWING_NEXT_TARGET") {
+            let next: f64 = next.parse()?;
+            wait_for(
+                &snapshot,
+                |s| !s.playing && s.duration >= next,
+                "appended frames",
+            )?;
+            let started = Instant::now();
+            tx.send((Command::Seek(next, SeekKind::Exact), 5, Some(3.0)))
+                .unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 5
+                        && !s.playing
+                        && !s.seeking
+                        && s.position
+                            .is_some_and(|position| (position - next).abs() <= 0.04)
+                },
+                "seek into appended frames",
+            )?;
+            println!(
+                "seek into appended frames at {next:.3} in {:?}",
+                started.elapsed()
+            );
+            tx.send((Command::Pause(false), 6, None)).unwrap();
+            wait_for(
+                &snapshot,
+                |s| {
+                    s.revision == 6
+                        && s.playing
+                        && s.position.is_some_and(|position| position > next + 0.05)
+                },
+                "resume after append",
+            )?;
+        }
+        drop(tx);
+        worker.join().unwrap();
+        Ok(())
     }
 
     #[test]
@@ -582,6 +866,7 @@ mod tests {
                 PlaybackWorker {
                     mpv: &mpv,
                     recording: None,
+                    indexed_mkv: IndexedMkv::default(),
                     awaiting_restart: false,
                     opening: false,
                     back_step: None,

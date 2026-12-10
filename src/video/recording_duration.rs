@@ -10,6 +10,7 @@ pub(super) struct RecordingDuration {
     _stop: mpsc::Sender<()>,
     updates: Receiver<(u64, f64)>,
     path: String,
+    matroska: bool,
     opened_size: Cell<u64>,
     opened_end: Cell<f64>,
     scanned_size: u64,
@@ -23,15 +24,39 @@ impl RecordingDuration {
         let (stop, stopped) = mpsc::channel();
         let (updates, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let Ok(file) = File::open(&source) else {
+            let file = if matroska {
+                super::indexed_mkv::open_probe_file(&source)
+            } else {
+                File::open(&source)
+            };
+            let Ok(file) = file else {
                 return;
             };
             let mut input = BufReader::new(file);
+            if matroska && super::indexed_mkv::has_finalized_index(&mut input, opened_size) {
+                return;
+            }
             let mut timeline = Timeline::default();
+            if matroska
+                && let Some((offset, origin, scale)) =
+                    super::indexed_mkv::tail_offset(&mut input, opened_size)
+            {
+                timeline.offset = offset;
+                timeline.first_cluster = Some(origin);
+                timeline.scale = Some(scale);
+            }
             let mut last_size = None;
             loop {
-                let Ok(size) = input.get_ref().metadata().map(|m| m.len()) else {
+                let Ok(current_size) = input.get_ref().metadata().map(|m| m.len()) else {
                     break;
+                };
+                if last_size.is_some_and(|size| current_size < size) {
+                    timeline = Timeline::default();
+                }
+                let size = if matroska && last_size.is_none() && opened_size > 0 {
+                    current_size.min(opened_size)
+                } else {
+                    current_size
                 };
                 // Bound each batch so replacing a large recording cancels promptly.
                 if last_size != Some(size) {
@@ -61,6 +86,9 @@ impl RecordingDuration {
                                 if updates.send((size, timeline.seconds())).is_err() {
                                     break;
                                 }
+                                if size < current_size {
+                                    continue;
+                                }
                             }
                             Err(error) => {
                                 log::warn!("Cannot read Matroska timeline: {error}");
@@ -78,11 +106,16 @@ impl RecordingDuration {
             _stop: stop,
             updates: receiver,
             path,
+            matroska,
             opened_size: Cell::new(opened_size),
             opened_end: Cell::new(0.0),
             scanned_size: 0,
             latest: 0.0,
         }
+    }
+
+    pub(super) fn matroska_path(&self) -> Option<&str> {
+        self.matroska.then_some(&self.path)
     }
 
     // Some demuxers keep the file length from when it was opened. Refresh
@@ -109,6 +142,11 @@ impl RecordingDuration {
 
     pub(super) fn latest(&mut self) -> f64 {
         for (size, seconds) in self.updates.try_iter() {
+            if size < self.scanned_size {
+                self.latest = 0.0;
+                self.opened_end.set(0.0);
+                self.opened_size.set(size);
+            }
             self.scanned_size = size;
             if size <= self.opened_size.get() {
                 self.opened_end.set(self.opened_end.get().max(seconds));
