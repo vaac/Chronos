@@ -15,11 +15,10 @@ This experimental build is based on Chronos v0.1.9. It adds chapter management a
 
 ## Installation
 
-Download and run `Chronos-Chapters-Setup-x64.exe` on Windows x64. Choose **Install for this Windows user** or **Portable** when prompted.
+- **Installer** — Run `Chronos-Chapters-Setup-x64.exe` and choose installation for the current Windows user or for all users. Installing for all users requires administrator approval.
+- **Portable ZIP** — Extract `Chronos-Chapters-Portable-x64.zip` and run `Chronos-Chapters.exe` from the extracted folder. The included `portable.ini` keeps settings and logs inside that folder.
 
-- Standard installation registers **Chronos Chapters** as a separate Windows application with its own settings.
-- Portable installation stores its settings and logs in the selected folder and skips Windows app registration.
-- Both modes are designed to coexist with the standard edition of Chronos.
+This release improves seeking in large standard MKV recordings while they are still being written. It also bounds reads for seekbar previews and the last complete Cluster.
 
 ## Important Notes
 
