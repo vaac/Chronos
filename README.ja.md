@@ -1,54 +1,77 @@
-# Chronos Chapters
+# Chronos Chapters の使い方
 
 [English](README.md)
 
-Chronos Chapters は、OBS などで録画中のファイルを含む、長時間の録画を見返すための Windows 向け動画プレーヤーです。Chronos に、名前付きチャプターとチャプターを起点にしたシーク範囲を追加しています。
+Chronos Chapters は、OBS などで録画した長時間の映像を見返すための Windows 向け動画プレーヤーです。録画を続けながら書き込み済みの範囲を再生し、見返したい位置に名前付きのチャプターを付けられます。
 
-## Windows にインストール
+## インストール（Windows x64）
 
-[Releases ページ](https://github.com/vaac/Chronos/releases)にある Chapter Edition のプレリリースから `Chronos-Chapters-Setup-x64.exe` をダウンロードします。
+[Chronos Chapters のプレリリース](https://github.com/vaac/Chronos/releases/tag/v0.1.9-chapter.2) の **Assets** から、使い方に合うファイルを選びます。
 
-| インストール方式 | 設定とログの保存先 |
+| ファイル | 起動方法と設定の保存先 |
 | --- | --- |
-| Install for this Windows user | Chronos Chapters を別アプリとして登録し、`%APPDATA%\ChronosChapters` に保存します。 |
-| Portable | 実行ファイルと同じ場所にある `data` フォルダーに保存します。書き込み可能なインストール先を選んでください。 |
+| `Chronos-Chapters-Setup-x64.exe` | セットアップを実行し、**現在のユーザーのみ**か**全ユーザー**を選びます。全ユーザー向けのインストールには管理者権限が必要です。設定とログは利用者ごとの `%APPDATA%\ChronosChapters` に保存されます。 |
+| `Chronos-Chapters-Portable-x64.zip` | 書き込み可能なフォルダーに ZIP をすべて展開し、`Chronos-Chapters.exe` を実行します。同梱の `portable.ini` を実行ファイルと同じ場所に置いておくと、設定とログがそのフォルダー内の `data` に保存されます。 |
 
-どちらも通常版の Chronos と共存できます。`fix/chapter-based-seek` ブランチは公式 Chronos v0.1.9 をベースにしています。
+どの方式でも通常版の Chronos と共存できます。
 
-## チャプターを管理する
+## 録画を開く・見返す
 
-1. ローカルの録画ファイルを開き、チャプターを追加したい位置に移動します。
-2. **Chapters → Add Chapter** を選ぶか、**C** を押します。
-3. **Chapters → Chapter List** から、チャプターへの移動、名前の変更、削除ができます。前後のチャプターへは **Page Up** と **Page Down** で移動できます。
-4. **Chapter List** でチャプター横の **Set Start** を選ぶと、その位置がシークバーの始点になります。**R** または **Chapter-based Seek Range** で範囲を切り替えられます。
+1. **ファイル → 開く**で動画を選ぶか、動画を Chronos Chapters のウィンドウにドラッグ＆ドロップします。
+2. 下部のシークバーをクリックまたはドラッグして、見たい場面に移動します。**Space** で一時停止・再生を切り替えます。
+3. コマ単位で見る場合は、一時停止して **.**（ピリオド）で1フレーム進め、**,**（コンマ）で1フレーム戻します。
 
-チャプター情報は録画ファイルと同じフォルダーに保存します。たとえば `recording.mkv` のチャプターは `recording.mkv.chapters.json` に保存されます。録画を移動するときは、このファイルも一緒に移動してください。チャプターの編集には録画フォルダーへの書き込み権限が必要です。従来のマーカーは引き続き使えます。チャプター用のキーは **Settings** で変更できます。
+OBS で通常の MKV を録画している場合は、録画中のファイルをそのまま開けます。しばらく停止していても、**End** を押すとその時点で再生できる末尾付近へ移動します。録画ソフトが書き込み中の部分があると、実際の録画時刻より少し手前に着地します。大きな録画中 MKV では、シークバーにカーソルを合わせたときに時刻だけが表示されることがあります。
 
-書き込み中の MKV や MPEG-TS でも、ローカルの録画を開いたままチャプターを管理できます。シークできる末尾は録画形式や録画ソフトの書き込み状況によって変わります。
+## チャプターを付ける
 
-## カーソルを選ぶ
+1. 保存したい位置に移動して **C** を押すか、ウィンドウ下部の **Add** を押します。
+2. **L** または **Chapters** を押して一覧を開きます。時刻をクリックするとその位置へ移動し、**Rename** で名前の変更、**Delete** で削除ができます。
+3. 再生位置より前のチャプターへは **Page Up**、後のチャプターへは **Page Down** で移動します。
 
-**ファイル → 設定** を開き、**Cursor Mode** を選びます。既定の **System Cursor** は Windows のポインターを使います。キャプチャ映像にアプリ側でカーソルを描画したい場合は **Software Cursor** を選びます。切り替えは即時に反映されます。OBS で使う場合は、カーソルが二重に映らないようキャプチャソース側のカーソル設定も確認してください。
+チャプターを保存すると、録画の隣に `recording.mkv.chapters.json` のような別ファイルが作られます。録画を移動するときはこのファイルも一緒に移動してください。チャプターの追加・編集には録画フォルダーへの書き込み権限が必要です。
 
-## 下部のチャプター操作とシーク開始位置
+## 見返す範囲の開始位置を決める
 
-下部のチャプター操作から一覧を開く、チャプターを保存する、前後のチャプターへ移動する操作ができます。一覧で名前を選んで **Set Chapter Start** を押すか、行の **Set Start** を押すとシーク開始位置になります。有効な行には **Seek Start** が表示されます。
+たとえば長時間の録画のうち、試合が始まった位置から見返したいときに使います。
 
-**Set Current Start** は一時停止中でも、現在の再生位置をシーク開始位置に設定できます。同じミリ秒に既存のチャプターがあればそれを使用し、それ以外はチャプターを作らず一時的な開始位置にします。**Seek Range** で、開いているファイルのシーク範囲を解除・再適用できます。設定の **Hide chapters before seek start** を有効にすると、範囲が有効な間だけ、開始位置より前のチャプターを一覧で非表示にします。
+- チャプターを開始位置にするには、一覧の該当行で **Set Start** を押します。行を選択してから下部の **Set Chapter Start** または **B** でも設定できます。
+- 現在の映像位置を使うには **Set Current Start** または **S** を押します。同じ時刻のチャプターがあればそれを使い、チャプターがなければ一時的な開始位置として扱います。
+- **Home** で有効な開始位置へ戻ります。**Seek Range** または **R** で範囲を解除すると録画全体に戻り、もう一度切り替えると設定した開始位置を再適用できます。
+- **ファイル → 設定**で **Hide chapters before seek start** を有効にすると、範囲が有効な間は開始位置より前のチャプターを一覧から隠せます。
+
+## よく使うショートカット
+
+| キー | 操作 |
+| --- | --- |
+| **Space** | 再生・一時停止 |
+| **← / →** | 少し戻る・進む |
+| **Home / End** | 範囲の開始・再生できる末尾付近へ移動 |
+| **. / ,** | 1フレーム進む・戻る |
+| **C / L** | チャプターを追加・一覧を開く |
+| **Page Up / Page Down** | 前・次のチャプターに移動 |
+| **B / S / R** | 選択したチャプターを範囲開始にする・現在位置を範囲開始にする・範囲を切り替える |
+| **Z / M** | 従来のマーカーへ移動・ミュートを切り替える |
+
+キー割り当ては **ファイル → 設定**で変更できます。
+
+## OBS のキャプチャにカーソルを映す
+
+**ファイル → 設定 → Cursor Mode** の **System Cursor** は Windows のカーソルを使用します。Chronos の画面内にカーソルを描画したい場合は **Software Cursor** を選びます。カーソルが二重に映る場合は、OBS のキャプチャソース側のカーソル設定も確認してください。
 
 ## ソースからビルド
 
-Windows x64、Rust の MSVC ツールチェーン、Visual Studio C++ Build Tools、LLVM、7-Zip が必要です。Windows 用の GitHub Actions も同じ依存関係をセットアップします。
+Windows x64、Rust の MSVC ツールチェーン、Visual Studio C++ Build Tools、LLVM、7-Zip が必要です。
 
 ```powershell
 pwsh -File packaging/get-windows-dependencies.ps1
 cargo build --release --locked
 ```
 
-実行ファイルは `target\release\Chronos-Chapters.exe` に出力されます。Inno Setup でインストーラーを作るには、以下を実行します。
+実行ファイルは `target\release\Chronos-Chapters.exe` に出力されます。Inno Setup でインストーラーとポータブル ZIP を作る場合は以下を実行します。
 
 ```powershell
 pwsh -File packaging/package-windows.ps1 -Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
 ```
 
-インストーラーは `target\windows-package\Chronos-Chapters-Setup-x64.exe` に出力されます。
+インストーラーと ZIP の出力先は `target\windows-package` です。

@@ -1,6 +1,6 @@
 # Chronos Chapters
 
-[日本語](README.ja.md)
+[日本語の使い方](README.ja.md)
 
 Chronos Chapters is a Windows video player for reviewing long recordings, including OBS recordings that are still being written. This edition adds named chapters and a chapter-based seek range to Chronos.
 
