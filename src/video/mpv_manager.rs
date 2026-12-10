@@ -1,4 +1,5 @@
 use super::recording_duration::RecordingDuration;
+use super::recording_seek::{RecordingSeek, Seek};
 use crate::config::AppConfig;
 use crate::video::render_context::GpuRenderContext;
 use crate::video::render_context::MpvError;
@@ -58,7 +59,7 @@ pub enum MpvCommand {
 
 pub struct MpvManager {
     pub render_ctx: GpuRenderContext,
-    pub mpv: Mpv,
+    pub mpv: Arc<Mpv>,
 
     cmd_tx: Sender<MpvCommand>,
     cmd_rx: Receiver<MpvCommand>,
@@ -70,6 +71,7 @@ pub struct MpvManager {
     pub duration: f64,
     pub current_time: f64,
     recording: Option<RecordingDuration>,
+    recording_seek: RecordingSeek,
 
     pub is_loaded: bool,
     pub is_playing: bool,
@@ -82,14 +84,16 @@ impl MpvManager {
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
         config: &AppConfig,
     ) -> Result<Self, ManagerError> {
-        let mpv = Mpv::with_initializer(|init| {
-            init.set_property("vo", "libmpv")?;
-            init.set_property("hwdec", "no")?;
-            init.set_property("volume-max", "100")?;
-            init.set_property("keep-open", "yes")?;
-            Ok(())
-        })
-        .expect("mpv initialize failed");
+        let mpv = Arc::new(
+            Mpv::with_initializer(|init| {
+                init.set_property("vo", "libmpv")?;
+                init.set_property("hwdec", "no")?;
+                init.set_property("volume-max", "100")?;
+                init.set_property("keep-open", "yes")?;
+                Ok(())
+            })
+            .expect("mpv initialize failed"),
+        );
 
         let frame_ready = Arc::new(AtomicBool::new(false));
 
@@ -106,6 +110,7 @@ impl MpvManager {
             .ok();
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let recording_seek = RecordingSeek::new(Arc::clone(&mpv));
 
         Ok(Self {
             mpv,
@@ -118,6 +123,7 @@ impl MpvManager {
             duration: 0.0,
             current_time: 0.0,
             recording: None,
+            recording_seek,
             is_loaded: false,
             is_playing: false,
             is_muted: false,
@@ -137,6 +143,7 @@ impl MpvManager {
         if path.is_empty() {
             return;
         }
+        self.recording_seek.reset();
 
         let at_eof = self
             .mpv
@@ -157,33 +164,61 @@ impl MpvManager {
             .mpv
             .command("loadfile", &[path, "replace", "0", "start=0"]);
         if loaded.is_ok() && local_mkv {
-            self.recording = Some(RecordingDuration::watch(path.to_owned()));
+            self.recording = Some(RecordingDuration::watch(path.into()));
         }
     }
 
     pub fn close_file(&mut self) {
+        self.recording_seek.reset();
         self.recording = None;
         self.duration = 0.0;
         self.mpv.command("stop", &[]).ok();
     }
 
     pub fn seek(&self, secs: f64) {
+        if let Some(recording) = &self.recording {
+            let current = self
+                .mpv
+                .get_property("time-pos")
+                .unwrap_or(self.current_time);
+            self.recording_seek
+                .submit(recording.path().clone(), Seek::Relative(secs), current);
+            return;
+        }
         let s = secs.to_string();
         self.mpv.command("seek", &[&s, "relative+exact"]).ok();
     }
 
-    pub fn seek_absolute(&mut self, secs: f64) {
+    pub fn seek_absolute(&self, secs: f64) {
+        if let Some(recording) = &self.recording {
+            self.recording_seek.submit(
+                recording.path().clone(),
+                Seek::Exact(secs),
+                self.current_time,
+            );
+            return;
+        }
         let s = secs.to_string();
         self.mpv.command("seek", &[&s, "absolute+exact"]).ok();
     }
 
     pub fn seek_keyframes(&self, secs: f64) {
+        if let Some(recording) = &self.recording {
+            self.recording_seek.submit(
+                recording.path().clone(),
+                Seek::Keyframes(secs),
+                self.current_time,
+            );
+            return;
+        }
         let s = secs.to_string();
-        self.mpv.command("seek", &[&s, "absolute+keyframes+exact"]).ok();
+        self.mpv
+            .command("seek", &[&s, "absolute+keyframes+exact"])
+            .ok();
     }
 
     pub fn seek_start(&mut self) {
-        self.mpv.command("seek", &["0", "absolute+exact"]).ok();
+        self.seek_absolute(0.0);
     }
 
     pub fn seek_end(&mut self) {
@@ -251,6 +286,11 @@ impl MpvManager {
 
     /// sync current state
     fn sync_state(&mut self) {
+        if self.recording_seek.take_source_changed()
+            && let Some(recording) = &self.recording
+        {
+            self.recording = Some(RecordingDuration::watch(recording.path().clone()));
+        }
         self.is_loaded = !self.mpv.get_property::<bool>("idle-active").unwrap_or(true);
         self.current_time = self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
         self.duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);

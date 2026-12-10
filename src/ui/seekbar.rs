@@ -127,28 +127,24 @@ impl<'a> Widget for SeekbarWidget<'a> {
                     let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                     let hover_time = (ratio as f64) * duration;
 
+                    let mut thumbnail_manager = self.thumbnail_manager.as_mut();
+                    if let Some(tm) = &mut thumbnail_manager {
+                        tm.request_thumbnail(hover_time);
+                    }
                     egui::Tooltip::for_enabled(&response)
                         .at_pointer()
                         .show(|ui| {
                             ui.label(Self::format_time(hover_time));
 
-                            if let Some(tm) = self.thumbnail_manager {
-                                tm.request_thumbnail(hover_time);
-
+                            if let Some(tm) = thumbnail_manager {
                                 if let Some(texture) = tm.get_texture(hover_time, ui.ctx()) {
                                     ui.add(
                                         egui::Image::new(&texture)
                                             .fit_to_exact_size(egui::vec2(213.0, 120.0)),
                                     );
-                                } else {
-                                    ui.allocate_space(egui::vec2(213.0, 120.0));
                                 }
                             }
                         });
-
-                    if let Some(tm) = self.thumbnail_manager {
-                        let _ = tm.request_thumbnail(hover_time);
-                    }
                 }
             }
         }

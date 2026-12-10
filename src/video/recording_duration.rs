@@ -1,29 +1,52 @@
 //! Follow the Matroska timeline without decoding packets or requiring final Cues.
-use std::fs::File;
+use super::indexed_mkv::{has_finalized_index, open_probe_file, tail_offset};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
 pub(super) struct RecordingDuration {
     _stop: mpsc::Sender<()>,
-    updates: Receiver<f64>,
+    path: Arc<str>,
+    updates: Receiver<(u64, f64)>,
+    size: u64,
     latest: f64,
 }
 
 impl RecordingDuration {
-    pub(super) fn watch(path: String) -> Self {
+    pub(super) fn watch(path: Arc<str>) -> Self {
+        let source = Arc::clone(&path);
         let (stop, stopped) = mpsc::channel();
         let (updates, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let Ok(file) = File::open(path) else { return };
+            let Ok(file) = open_probe_file(&source) else {
+                return;
+            };
+            let Ok(visible) = file.metadata().map(|metadata| metadata.len()) else {
+                return;
+            };
             let mut input = BufReader::new(file);
+            if has_finalized_index(&mut input, visible) {
+                return;
+            }
             let mut timeline = Timeline::default();
+            if let Some((offset, origin, scale)) = tail_offset(&mut input, visible) {
+                timeline.offset = offset;
+                timeline.first_cluster = Some(origin);
+                timeline.scale = Some(scale);
+            }
             let mut last_size = None;
+            let mut observed_size = visible;
             loop {
                 let Ok(size) = input.get_ref().metadata().map(|m| m.len()) else {
                     break;
                 };
+                if size < observed_size {
+                    timeline = Timeline::default();
+                    last_size = None;
+                }
+                observed_size = size;
                 // Bound each batch so replacing a large recording cancels promptly.
                 if last_size != Some(size) {
                     match timeline.scan(&mut input, size) {
@@ -35,7 +58,7 @@ impl RecordingDuration {
                         }
                         Ok(false) => {
                             last_size = Some(size);
-                            if updates.send(timeline.seconds()).is_err() {
+                            if updates.send((size, timeline.seconds())).is_err() {
                                 break;
                             }
                         }
@@ -52,14 +75,25 @@ impl RecordingDuration {
         });
         Self {
             _stop: stop,
+            path,
             updates: receiver,
+            size: 0,
             latest: 0.0,
         }
     }
 
+    pub(super) fn path(&self) -> &Arc<str> {
+        &self.path
+    }
+
     pub(super) fn latest(&mut self) -> f64 {
-        for seconds in self.updates.try_iter() {
-            self.latest = self.latest.max(seconds);
+        for (size, seconds) in self.updates.try_iter() {
+            self.latest = if size < self.size {
+                seconds
+            } else {
+                self.latest.max(seconds)
+            };
+            self.size = size;
         }
         self.latest
     }
@@ -105,6 +139,36 @@ impl Timeline {
             / 1e9
     }
 
+    fn complete_cluster_at(
+        r: &mut BufReader<impl Read + Seek>,
+        offset: u64,
+        size: u64,
+    ) -> io::Result<bool> {
+        let position = r.stream_position()?;
+        r.seek(SeekFrom::Start(offset))?;
+        let complete: io::Result<bool> = (|| {
+            if vint(r, true)?.0 != 0x1f43b675 {
+                return Ok(false);
+            }
+            let (length, width) = vint(r, false)?;
+            Ok(length > 0
+                && length != (1u64 << (7 * width)) - 1
+                && length <= size.saturating_sub(r.stream_position()?))
+        })();
+        r.seek(SeekFrom::Start(position))?;
+        match complete {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
     // Descend only into these Matroska master elements. Skip packet payloads
     // by their declared lengths so payload bytes cannot resemble a Cluster ID.
     fn scan(&mut self, r: &mut BufReader<impl Read + Seek>, size: u64) -> io::Result<bool> {
@@ -122,11 +186,15 @@ impl Timeline {
             let unknown = len == (1u64 << (7 * width)) - 1;
 
             if id == 0x1f43b675 {
-                self.skip_to = if unknown {
-                    None
-                } else {
-                    start.checked_add(len).filter(|&end| end <= size)
-                };
+                self.skip_to = None;
+                if !unknown
+                    && let Some(end) = start.checked_add(len).filter(|&end| end < size)
+                    && Self::complete_cluster_at(r, end, size)?
+                {
+                    // Skip interior clusters while reading the tail's block
+                    // timestamps to track the playable end of the recording.
+                    self.skip_to = Some(end);
+                }
                 self.offset = start;
                 continue;
             }
@@ -180,6 +248,31 @@ impl Timeline {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn preserves_the_last_written_timestamp_in_sized_clusters() {
+        let mut bytes = vec![
+            0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x82, 0x03, 0xe8, // first cluster, 1000
+            0xa3, 0x84, 0x81, 0x01, 0xf4, 0x80, // block at 1500
+            0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x82, 0x07, 0xd0, // second cluster, 2000
+        ];
+        let mut timeline = Timeline::default();
+        let mut input = BufReader::new(Cursor::new(&bytes[..]));
+        assert!(!timeline.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(timeline.seconds(), 0.5);
+
+        bytes.extend_from_slice(&[
+            0xa3, 0x84, 0x81, 0x01, 0xf4, 0x80, // block at 2500
+            0x1c, 0x53, 0xbb, 0x6b, 0x80, // Cues
+        ]);
+        let mut input = BufReader::new(Cursor::new(&bytes[..]));
+        assert!(!timeline.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(timeline.seconds(), 1.5);
+
+        let mut reopened = Timeline::default();
+        assert!(!reopened.scan(&mut input, bytes.len() as u64).unwrap());
+        assert_eq!(reopened.seconds(), 1.5);
+    }
 
     #[test]
     fn resumes_inside_an_unfinished_block() {
